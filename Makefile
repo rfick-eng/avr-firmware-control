@@ -1,7 +1,7 @@
 MCU = atmega328p
 F_CPU = 16000000UL
 
-PROGRAMMER_ARGS = -P COM9
+PROGRAMMER_ARGS = -P COM3
 BUILD_DIR = build
 
 GCC_DIR = /d/avr-gcc/bin
@@ -33,20 +33,20 @@ OBJS = $(patsubst %.c, $(BUILD_DIR)/%.o, $(SRCS))
 $(BUILD_DIR)/%.o: %.c
 	mkdir -p $(dir $@) && $(CC) $(CFLAGS) -c $< -o $@
 
-main.elf: $(OBJS)
+$(BUILD_DIR)/main.elf: $(OBJS)
 	$(CC) $(LDFLAGS) $(OBJS) -lm -o $@
 
-main.hex: main.elf
-	$(OBJCOPY) -O ihex -R .eeprom main.elf main.hex
+$(BUILD_DIR)/main.hex: $(BUILD_DIR)/main.elf
+	$(OBJCOPY) -O ihex -R .eeprom $< $@
 
-flash: main.hex
+flash: $(BUILD_DIR)/main.hex
 	$(AVRDUDE) -c arduino -p $(MCU) $(PROGRAMMER_ARGS) -D -U flash:w:$<
 
 -include $(OBJS:.o=.d)
 
 .PHONY: clean all flash
 
-all : main.hex
+all : $(BUILD_DIR)/main.hex
 
 clean :
-	rm -rf $(BUILD_DIR) && rm -f main.elf main.hex
+	rm -rf $(BUILD_DIR)
