@@ -145,7 +145,78 @@ typedef enum:uint8_t{
  */
 [[nodiscard]] status_t timer_deinit(timer_id_t);
 
+/**
+ * @brief  Starts (or restarts) the counter.
+ *
+ * Connects the compare outputs configured with timer_set_channel() (they
+ * stay disconnected while the timer is stopped) and writes the clock-select
+ * bits. TCNT continues from its current value, so stop/start pauses and
+ * resumes the count.
+ *
+ * @param t          Claimed timer.
+ * @param prescaler  Clock divider. 0 = keep the current one (chosen by
+ *                   timer_set_frequency() or the last explicit value).
+ *                   Timer0/1: 1, 8, 64, 256, 1024.
+ *                   Timer2:   1, 8, 32, 64, 128, 256, 1024.
+ *                   An explicit value is remembered for later starts with 0.
+ *
+ * @retval STATUS_OK         Counter running.
+ * @retval STATUS_ERR_PARAM  Invalid timer id or prescaler not available on
+ *                           this timer (nothing is written).
+ * @retval STATUS_ERR_STATE  Timer not claimed or suspended.
+ *
+ * @warning An explicit prescaler in OCRnA/ICR1 modes does not recompute TOP:
+ *          the frequency then differs from what timer_set_frequency() reported.
+ *          Use explicit values mainly for fixed-TOP modes (Normal, 0xFF, ...),
+ *          where timer_set_frequency() is not available.
+ * @note    Right after timer_init() without timer_set_frequency(), 0 means clk/1.
+ * @note    Timer0 and Timer1 share one prescaler counter; the first tick
+ *          after start may come up to N-1 CPU cycles early.
+ * @note    Side effects: writes TCCRnA (COM bits) and TCCRnB (CS bits),
+ *          stores the prescaler index. Not ISR-safe.
+ *
+ * @code
+ * // Frequency mode: prescaler chosen by set_frequency
+ * uint32_t hz;
+ * (void)timer_set_frequency(HAL_TIMER_1, 1000, &hz);
+ * (void)timer_start(HAL_TIMER_1, 0);
+ *
+ * // Fixed TOP: Timer0 overflow every 256 * 1024 / 16 MHz = 16.4 ms
+ * (void)timer_start(HAL_TIMER_0, 1024);
+ * @endcode
+ */
 [[nodiscard]] status_t timer_start(timer_id_t ,uint16_t prescaler);
+/**
+ * @brief  Pauses the counter and puts its compare outputs into idle level.
+ *
+ * Clears the clock-select bits and disconnects both OC outputs, so the pins
+ * drive their PORT level: low, or high for TIMER_COM_SET (inverting), as
+ * prepared by timer_set_channel(). Mode, TOP, duty, TCNT, prescaler and
+ * interrupt enables are kept; timer_start(t, 0) reconnects the outputs and
+ * resumes the count with the same prescaler.
+ *
+ * @param t  Claimed timer; may be suspended.
+ *
+ * @retval STATUS_OK         Counter stopped (also when already stopped).
+ * @retval STATUS_ERR_PARAM  Invalid timer id.
+ * @retval STATUS_ERR_STATE  Timer not claimed.
+ *
+ * @note    No overflow or compare-match interrupts occur while stopped.
+ *          Input capture (Timer1) still works: its edge detector runs on the
+ *          system clock, so an edge on ICP1 sets ICF1, copies the frozen
+ *          TCNT1 into ICR1 and runs an attached CAPT callback
+ *          (datasheet 15.6.1). Not in modes with ICR1 as TOP.
+ * @note    On a suspended timer the module clock is switched on briefly to
+ *          write the registers; the counter may advance a few CPU cycles.
+ *          It stays suspended.
+ * @note    Side effects: writes TCCRnA (COM bits), TCCRnB (CS bits), PRR
+ *          when suspended. Not ISR-safe.
+ *
+ * @code
+ * (void)timer_stop(HAL_TIMER_1);      // PWM pin goes low immediately
+ * (void)timer_start(HAL_TIMER_1, 0);  // PWM continues with the same settings
+ * @endcode
+ */
 [[nodiscard]] status_t timer_stop(timer_id_t);
 [[nodiscard]] status_t timer_suspend(timer_id_t);
 [[nodiscard]] status_t timer_resume(timer_id_t);

@@ -70,7 +70,11 @@ typedef struct {
   uint8_t wgm;          // current wgm value
   uint8_t prev_presc;   // last selected prescaler
   uint16_t top;         // last TOP written by timer_set_frequency
+  bool    running;      // clock selected by timer_start, cleared by timer_stop
+  uint8_t com;          // wanted COMnA/COMnB bits (TCCRnA 7:4), only connected while running
 } timer_state_t;
+
+#define TCCRA_COM_MASK  0xF0u   // COMnA1:0, COMnB1:0
 
 static_assert(sizeof(wgm_mode_t) == 2, "enum : uint8_t needs to work");
 
@@ -502,16 +506,54 @@ status_t timer_start(timer_id_t t, uint16_t prescaler){
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
 
-  *d->tccrb = (uint8_t)((*d->tccrb & (uint8_t)~d->cs_mask) | d->pre_bits[state[t].prev_presc]);
+  uint8_t idx = state[t].prev_presc;        // 0 = keep set_frequency's choice
+  if(prescaler != 0){
+    bool found = false;
+    for(uint8_t i = 0;i < d->pre_count;i++){
+      if(d->pre_val[i] == prescaler){
+        idx = i;
+        found = true;
+        break;
+      }
+    }
+    if(!found) return STATUS_ERR_PARAM;
+  }
+  state[t].prev_presc = idx;
+
+  // Reconnect the outputs configured by timer_set_channel, then give the counter its clock
+  if (!state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~TCCRA_COM_MASK) | state[t].com);
+    state[t].running = true;
+  }
+  *d->tccrb = (uint8_t)((*d->tccrb & (uint8_t)~d->cs_mask) | d->pre_bits[idx]);
 
   return STATUS_OK;
 }
+
+/** Clock off and OC outputs disconnected: pins fall back to their PORT (idle) level. */
+static void halt(const HAL_FLASH timer_desc_t *d){
+  *d->tccrb &= (uint8_t)~d->cs_mask;
+  *d->tccra &= (uint8_t)~TCCRA_COM_MASK;
+}
+
 status_t timer_stop(timer_id_t t){
-  status_t stat = check_ready(t);
-  if(stat != STATUS_OK) return stat;
+  if (t >= HAL_TIMER_COUNT) return STATUS_ERR_PARAM;
+  if (!state[t].in_use)     return STATUS_ERR_STATE;
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
-  *d->tccrb &= (uint8_t) ~d->cs_mask;
+
+  if (state[t].suspended){
+    // Registers are only writable with the module clock on; the counter may
+    // advance a few CPU cycles before the CS bits are cleared.
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+      power_enable(d->prr_mask);
+      halt(d);
+      power_disable(d->prr_mask);
+    }
+  } else {
+    halt(d);
+  }
+  state[t].running = false;
 
   return STATUS_OK;
 }
@@ -555,13 +597,23 @@ status_t timer_set_channel(timer_id_t t, timer_channel_t channel,timer_com_t com
   const bool pwm = mode == TIMER_MODE_FAST_PWM || mode == TIMER_MODE_PHASE_CORRECT_PWM
               || mode == TIMER_MODE_PHASE_FREQ_CORRECT_PWM;
   if (channel == TIMER_CH_B && com == TIMER_COM_TOGGLE && pwm) return STATUS_ERR_PARAM;
-  // Pin first, so it does not glitch the wrong way once the OC unit takes over
+  // Pin first, so it does not glitch the wrong way once the OC unit takes over.
+  // Its PORT level is the idle level whenever the output is disconnected
+  // (timer stopped): high for inverting (SET), otherwise low.
   if(com != TIMER_COM_DISCONNECTED){
-    s = GPIO_set_output(d->oc_pin[channel]);   // check the real signature in gpio.h
+    const gpio_id_t pin = d->oc_pin[channel];
+    s = (com == TIMER_COM_SET) ? GPIO_set_pin_high(pin) : GPIO_set_pin_low(pin);
+    if (s != STATUS_OK) return s;
+    s = GPIO_set_output(pin);
     if (s != STATUS_OK) return s;
   }
 
-  *d->tccra = (uint8_t)((*d->tccra & ~(0x03u << shift)) | ((uint8_t)com << shift));
+  const uint8_t field = (uint8_t)(0x03u << shift);
+  state[t].com = (uint8_t)((state[t].com & (uint8_t)~field) | ((uint8_t)com << shift));
+  // Stopped timer: keep the output disconnected, timer_start connects it
+  if (state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~field) | ((uint8_t)com << shift));
+  }
   return STATUS_OK;
 } 
 

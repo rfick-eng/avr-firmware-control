@@ -100,7 +100,7 @@ static status_t motor_init(void){
   // timer_set_frequency liefert TOP nicht zurück: Prescaler 1, Fast PWM
   pwm_top = (uint16_t)(F_CPU / actual_hz - 1u);
 
-  return timer_start(HAL_TIMER_1, 1);
+  return timer_start(HAL_TIMER_1, 0);   // 0 = prescaler from timer_set_frequency
 }
 
 // speed: 0 (aus) ... 255
