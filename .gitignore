@@ -2,3 +2,10 @@ build/
 main.elf
 main.hex
 docs/
+
+# Veraltetes, wird nicht mehr benutzt (nur lokal)
+legacy/
+
+# Qt-Buildordner und persönliche Qt-Creator-Einstellungen
+wip/GUI/gui/build/
+*.user
