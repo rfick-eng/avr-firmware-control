@@ -327,6 +327,38 @@ static void write_wgm(const HAL_FLASH timer_desc_t * d,uint8_t wgm){
   *d->tccrb = (uint8_t)(*d->tccrb & (uint8_t)~0x18) | ((wgm & 0x0C) << 1);
 }
 
+/**
+ * Is compare output mode @p com valid on @p channel in WGM mode @p wgm?
+ *
+ * Datasheet COM tables (14-3..14-7, 15-3/15-4, 17-3..17-7): in PWM modes
+ * TOGGLE only works on channel A, and only when TOP is OCRnA (Timer1 Fast PWM
+ * also with TOP = ICR1, mode 14). Elsewhere OCnA would silently stay
+ * disconnected; on channel B it is reserved (Timer0/2) or has no effect (Timer1).
+ *
+ * @retval STATUS_OK               valid
+ * @retval STATUS_ERR_PARAM        TOGGLE on channel B in a PWM mode
+ * @retval STATUS_ERR_UNSUPPORTED  TOGGLE on channel A in a PWM mode without OCRnA TOP
+ */
+static status_t check_com(timer_id_t t, uint8_t wgm, timer_channel_t channel, timer_com_t com){
+  if (com != TIMER_COM_TOGGLE) return STATUS_OK;
+
+  const wgm_mode_t m = timers[t].timer_mode_table[wgm];
+  const bool pwm = m.mode == TIMER_MODE_FAST_PWM || m.mode == TIMER_MODE_PHASE_CORRECT_PWM
+                || m.mode == TIMER_MODE_PHASE_FREQ_CORRECT_PWM;
+  if (!pwm) return STATUS_OK;
+
+  if (channel == TIMER_CH_B) return STATUS_ERR_PARAM;
+  if (m.top_value == TIMER_TOP_OCRA) return STATUS_OK;
+  if (t == HAL_TIMER_1 && m.mode == TIMER_MODE_FAST_PWM && m.top_value == TIMER_TOP_ICR1) return STATUS_OK;
+  return STATUS_ERR_UNSUPPORTED;
+}
+
+/** COM setting of @p channel stored by timer_set_channel. */
+static timer_com_t stored_com(timer_id_t t, timer_channel_t channel){
+  const uint8_t shift = (channel == TIMER_CH_A) ? 6 : 4;
+  return (timer_com_t)((state[t].com >> shift) & 0x03u);
+}
+
 status_t timer_set_mode(timer_id_t t , timer_mode_t mode,timer_top_t top){
   status_t stat = check_ready(t);
   if(stat != STATUS_OK) return stat;
@@ -334,23 +366,28 @@ status_t timer_set_mode(timer_id_t t , timer_mode_t mode,timer_top_t top){
   uint8_t wgm =  0;
   const HAL_FLASH timer_desc_t *  d = &timers[t];
   for(; wgm<d->timer_mode_table_count;wgm++){
-    if(d->timer_mode_table[wgm].mode == mode &&d->timer_mode_table[wgm].top_value == top){
-      write_wgm(d,wgm);
-      state[t].wgm=wgm;
-      // Fixed-TOP modes: TOP is known now. OCRnA/ICR1 modes: 0 = unknown until
-      // timer_set_frequency writes it (also clears a stale TOP from the previous mode).
-      switch(top){
-        case TIMER_TOP_0X00FF: state[t].top = 0x00FF; break;
-        case TIMER_TOP_0X01FF: state[t].top = 0x01FF; break;
-        case TIMER_TOP_0X03FF: state[t].top = 0x03FF; break;
-        case TIMER_TOP_MAX:    state[t].top = d->top_max; break;
-        default:               state[t].top = 0; break;
-      }
-      return STATUS_OK;
-    }
+    if(d->timer_mode_table[wgm].mode == mode &&d->timer_mode_table[wgm].top_value == top) break;
+  }
+  if (wgm >= d->timer_mode_table_count) return STATUS_ERR_UNSUPPORTED;
+
+  // Outputs set up with timer_set_channel must stay valid in the new mode
+  if (check_com(t, wgm, TIMER_CH_A, stored_com(t, TIMER_CH_A)) != STATUS_OK ||
+      check_com(t, wgm, TIMER_CH_B, stored_com(t, TIMER_CH_B)) != STATUS_OK){
+    return STATUS_ERR_STATE;
   }
 
-  return  STATUS_ERR_UNSUPPORTED;
+  write_wgm(d,wgm);
+  state[t].wgm=wgm;
+  // Fixed-TOP modes: TOP is known now. OCRnA/ICR1 modes: 0 = unknown until
+  // timer_set_frequency writes it (also clears a stale TOP from the previous mode).
+  switch(top){
+    case TIMER_TOP_0X00FF: state[t].top = 0x00FF; break;
+    case TIMER_TOP_0X01FF: state[t].top = 0x01FF; break;
+    case TIMER_TOP_0X03FF: state[t].top = 0x03FF; break;
+    case TIMER_TOP_MAX:    state[t].top = d->top_max; break;
+    default:               state[t].top = 0; break;
+  }
+  return STATUS_OK;
 }
 
 /**
@@ -599,10 +636,8 @@ status_t timer_set_channel(timer_id_t t, timer_channel_t channel,timer_com_t com
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
   const uint8_t shift = (channel == TIMER_CH_A) ? 6 : 4;
-  timer_mode_t mode =  d->timer_mode_table[state[t].wgm].mode;
-  const bool pwm = mode == TIMER_MODE_FAST_PWM || mode == TIMER_MODE_PHASE_CORRECT_PWM
-              || mode == TIMER_MODE_PHASE_FREQ_CORRECT_PWM;
-  if (channel == TIMER_CH_B && com == TIMER_COM_TOGGLE && pwm) return STATUS_ERR_PARAM;
+  s = check_com(t, state[t].wgm, channel, com);
+  if (s != STATUS_OK) return s;
   // Pin first, so it does not glitch the wrong way once the OC unit takes over.
   // Its PORT level is the idle level whenever the output is disconnected
   // (timer stopped): high for inverting (SET), otherwise low.

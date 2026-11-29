@@ -266,6 +266,43 @@ typedef enum:uint8_t{
  */
 [[nodiscard]] status_t timer_resume(timer_id_t);
 
+/**
+ * @brief  Selects what a compare output pin (OCnA/OCnB) does.
+ *
+ * Pin mapping: Timer0 A=PD6 B=PD5, Timer1 A=PB1 B=PB2, Timer2 A=PB3 B=PD3.
+ * For any connected mode the pin is first set to its idle level (high for
+ * TIMER_COM_SET, otherwise low) and made an output, so it never glitches.
+ * The setting is remembered: it is applied immediately while the timer
+ * runs, otherwise by timer_start()/timer_resume(). While stopped the pin
+ * stays at the idle level.
+ *
+ * @param t        Claimed timer.
+ * @param channel  TIMER_CH_A or TIMER_CH_B.
+ * @param com      Meaning depends on the mode:
+ *                 - DISCONNECTED: pin is a normal GPIO (DDR/PORT unchanged)
+ *                 - TOGGLE: toggle on compare match. Normal/CTC: both
+ *                   channels. PWM: channel A only, and only with TOP = OCRnA
+ *                   (Timer1 Fast PWM also TOP = ICR1)
+ *                 - CLEAR:  Normal/CTC clear on match; PWM non-inverting
+ *                 - SET:    Normal/CTC set on match;   PWM inverting
+ *
+ * @retval STATUS_OK              Setting stored (and applied if running).
+ * @retval STATUS_ERR_PARAM       Invalid timer, channel or com; TOGGLE on
+ *                                channel B in a PWM mode.
+ * @retval STATUS_ERR_UNSUPPORTED TOGGLE on channel A in a PWM mode whose TOP
+ *                                is not OCRnA (the pin would stay silent).
+ * @retval STATUS_ERR_STATE       Timer not claimed or suspended.
+ *
+ * @note    Set the mode first. timer_set_mode() later refuses a mode in which
+ *          a stored setting would be invalid.
+ * @note    Side effects: writes PORTx/DDRx of the OC pin, TCCRnA (COM bits)
+ *          while running. Not ISR-safe.
+ *
+ * @code
+ * (void)timer_set_mode(HAL_TIMER_1, TIMER_MODE_FAST_PWM, TIMER_TOP_ICR1);
+ * (void)timer_set_channel(HAL_TIMER_1, TIMER_CH_A, TIMER_COM_CLEAR); // D9 PWM
+ * @endcode
+ */
 [[nodiscard]] status_t timer_set_channel(timer_id_t, timer_channel_t,timer_com_t);
 [[nodiscard]] status_t timer_set_mode(timer_id_t,timer_mode_t,timer_top_t);
 [[nodiscard]] status_t timer_set_frequency(timer_id_t, uint32_t hz,uint32_t *actual_hz);
