@@ -78,7 +78,16 @@ static_assert(sizeof(wgm_mode_t) == 2, "enum : uint8_t needs to work");
 
 static timer_state_t state[HAL_TIMER_COUNT];
 
-static volatile timer_callback_t cb;
+// One callback per timer and interrupt source, read by the ISRs below
+static timer_callback_t volatile callbacks[HAL_TIMER_COUNT][TIMER_IRQ_COUNT];
+
+// Enable bit in TIMSKn = flag bit in TIFRn, identical for all three timers
+static const uint8_t irq_bit[TIMER_IRQ_COUNT] = {
+  [TIMER_IRQ_OVF]   = TOIE1,
+  [TIMER_IRQ_COMPA] = OCIE1A,
+  [TIMER_IRQ_COMPB] = OCIE1B,
+  [TIMER_IRQ_CAPT]  = ICIE1,
+};
 
 //-----------------LOOKUP-TABLES---------------------
 // Uses CS1x for both Timer0 and Timer1, this works because the bit positions are the same
@@ -237,6 +246,14 @@ static void reg_write(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg, uin
   }
 }
 
+/** All interrupt flag bits of this timer in TIFRn (TOV, OCFA, OCFB, ICF1 on Timer1). */
+static uint8_t timer_irq_flags(const HAL_FLASH timer_desc_t *d){
+  // Bit positions are identical for TIFR0/1/2
+  uint8_t mask = (uint8_t)(_BV(TOV1) | _BV(OCF1A) | _BV(OCF1B));
+  if (d->caps & TIMER_CAP_ICR) mask |= _BV(ICF1);
+  return mask;
+}
+
 static uint16_t reg_read(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg){
   if(d->caps & TIMER_CAP_16BIT){
     uint16_t v;
@@ -257,16 +274,22 @@ status_t timer_init(timer_id_t t){
 
   power_enable(d->prr_mask);
 
+  *d->timsk = 0;               // No Interrupts (first, per datasheet clock-switch procedure)
+  // Timer2: back to synchronous clk_I/O. Changing AS2 may corrupt TCNT2/OCR2x/TCCR2x,
+  // all of them are rewritten below.
+  if (d->caps & TIMER_CAP_ASYNC) ASSR = 0;   // AS2 = 0, EXCLK = 0
   *d->tccrb = 0;               // Clock stop, WGMn2/WGM13 = 0
-  *d->timsk = 0;               // No Interrupts
   *d->tccra = 0;               // COM-Bits, WGMn1:0
   *d->focr  = 0;
-  reg_write(d, d->tcnt, 0);    
+  reg_write(d, d->tcnt, 0);
   reg_write(d, d->ocra, 0);
   reg_write(d, d->ocrb, 0);
-  *d->tifr  = 0xFF;
-  
-  state[t] = (timer_state_t){ .in_use = true };
+  if (d->caps & TIMER_CAP_ICR) reg_write(d, (volatile uint8_t *)&ICR1, 0);
+  // Writing 1 clears a flag; reserved bits are left at 0
+  *d->tifr  = timer_irq_flags(d);
+
+  // WGM 0 = Normal mode with fixed TOP, same state timer_set_mode(NORMAL, TOP_MAX) gives
+  state[t] = (timer_state_t){ .in_use = true, .top = d->top_max };
 
   return STATUS_OK;
 }
@@ -277,15 +300,16 @@ status_t timer_deinit(timer_id_t t){
 
   const HAL_FLASH timer_desc_t *d = &timers[t];
 
-  power_enable(d->prr_mask); // if supended, so registers can be written
+  power_enable(d->prr_mask); // if suspended, so registers can be written
 
+  *d->timsk = 0;               // No Interrupts, first: nothing can fire while stopping
   *d->tccrb = 0;               // Clock stop, WGMn2/WGM13 = 0
-  *d->timsk = 0;               // No Interrupts
   *d->tccra = 0;               // COM-Bits, WGMn1:0
   *d->focr  = 0;
-  *d->tifr  = 0xFF;
+  *d->tifr  = timer_irq_flags(d);
 
-  if(t == HAL_TIMER_1) cb = nullptr; // TODO: per-timer/per-IRQ callbacks
+  // Interrupts are off, so no ISR reads these while they are cleared
+  for (uint8_t i = 0; i < TIMER_IRQ_COUNT; i++) callbacks[t][i] = nullptr;
 
   power_disable(d->prr_mask);
 
@@ -552,7 +576,65 @@ status_t timer_set_duty(timer_id_t t, timer_channel_t ch, uint16_t value){
   return STATUS_OK;
 }
 
-ISR(TIMER1_COMPA_vect) {
-  timer_callback_t f = cb;
+//------------------- Interrupts -------------------
+
+static status_t check_irq(timer_id_t t, timer_irq_t irq){
+  status_t s = check_ready(t);
+  if (s != STATUS_OK) return s;
+  if (irq >= TIMER_IRQ_COUNT) return STATUS_ERR_PARAM;
+  if (irq == TIMER_IRQ_CAPT && !(timers[t].caps & TIMER_CAP_ICR)) return STATUS_ERR_UNSUPPORTED;
+  return STATUS_OK;
+}
+
+status_t timer_attach_irq(timer_id_t t, timer_irq_t irq, timer_callback_t callback){
+  status_t s = check_irq(t, irq);
+  if (s != STATUS_OK) return s;
+  if (callback == nullptr) return STATUS_ERR_PARAM;
+
+  const HAL_FLASH timer_desc_t *d = &timers[t];
+  const uint8_t bit = (uint8_t)_BV(irq_bit[irq]);
+
+  // Pointer (2 bytes) and enable bit change together, an ISR never sees half of it
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+    callbacks[t][irq] = callback;
+    // Newly enabled: drop a stale flag so the callback does not fire at once.
+    // Already enabled (callback replaced): keep a pending event.
+    if (!(*d->timsk & bit)) *d->tifr = bit;
+    *d->timsk |= bit;
+  }
+  return STATUS_OK;
+}
+
+status_t timer_detach_irq(timer_id_t t, timer_irq_t irq){
+  status_t s = check_irq(t, irq);
+  if (s != STATUS_OK) return s;
+
+  const HAL_FLASH timer_desc_t *d = &timers[t];
+  const uint8_t bit = (uint8_t)_BV(irq_bit[irq]);
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+    *d->timsk &= (uint8_t)~bit;
+    callbacks[t][irq] = nullptr;
+  }
+  return STATUS_OK;
+}
+
+static inline void dispatch(timer_id_t t, timer_irq_t irq){
+  const timer_callback_t f = callbacks[t][irq];
   if (f != nullptr) f();
 }
+
+#define TIMER_ISR(vector, t, irq) ISR(vector) { dispatch(t, irq); }
+
+TIMER_ISR(TIMER0_OVF_vect,   HAL_TIMER_0, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER0_COMPA_vect, HAL_TIMER_0, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER0_COMPB_vect, HAL_TIMER_0, TIMER_IRQ_COMPB)
+
+TIMER_ISR(TIMER1_OVF_vect,   HAL_TIMER_1, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER1_COMPA_vect, HAL_TIMER_1, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER1_COMPB_vect, HAL_TIMER_1, TIMER_IRQ_COMPB)
+TIMER_ISR(TIMER1_CAPT_vect,  HAL_TIMER_1, TIMER_IRQ_CAPT)
+
+TIMER_ISR(TIMER2_OVF_vect,   HAL_TIMER_2, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER2_COMPA_vect, HAL_TIMER_2, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER2_COMPB_vect, HAL_TIMER_2, TIMER_IRQ_COMPB)
