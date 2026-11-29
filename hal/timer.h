@@ -218,7 +218,52 @@ typedef enum:uint8_t{
  * @endcode
  */
 [[nodiscard]] status_t timer_stop(timer_id_t);
+/**
+ * @brief  Freezes the whole timer module and gates its clock off (PRR)
+ *         to save power.
+ *
+ * First disconnects both OC outputs, so the pins drop to their idle level
+ * (low, or high for TIMER_COM_SET) instead of staying frozen mid-PWM. Then
+ * the module clock is switched off; TCNT, mode, prescaler, compare values
+ * and flags are kept and timer_resume() continues exactly where it stopped
+ * (datasheet 9.9). While suspended the timer registers cannot be accessed:
+ * all timer functions except timer_resume(), timer_stop() and
+ * timer_deinit() return STATUS_ERR_STATE.
+ *
+ * @param t  Claimed timer.
+ *
+ * @retval STATUS_OK         Suspended (also when already suspended).
+ * @retval STATUS_ERR_PARAM  Invalid timer id.
+ * @retval STATUS_ERR_STATE  Timer not claimed, or Timer2 runs asynchronously.
+ *
+ * @note    No timer interrupts occur while suspended, not even input capture.
+ * @note    Side effects: writes TCCRnA (COM bits) and PRR. Not ISR-safe.
+ *
+ * @code
+ * (void)timer_suspend(HAL_TIMER_2);   // unused for a while, save power
+ * ...
+ * (void)timer_resume(HAL_TIMER_2);
+ * @endcode
+ */
 [[nodiscard]] status_t timer_suspend(timer_id_t);
+
+/**
+ * @brief  Switches a suspended timer's clock back on and continues.
+ *
+ * The timer resumes in the exact state it was suspended in. If it was
+ * running, the compare outputs configured with timer_set_channel() are
+ * reconnected; a stopped timer keeps them disconnected until timer_start().
+ *
+ * @param t  Claimed timer.
+ *
+ * @retval STATUS_OK         Resumed (also when not suspended).
+ * @retval STATUS_ERR_PARAM  Invalid timer id.
+ * @retval STATUS_ERR_STATE  Timer not claimed.
+ *
+ * @note    Interrupt flags pending at suspend time fire right after resume
+ *          if their interrupt is enabled and global interrupts are on.
+ * @note    Side effects: writes PRR and TCCRnA (COM bits). Not ISR-safe.
+ */
 [[nodiscard]] status_t timer_resume(timer_id_t);
 
 [[nodiscard]] status_t timer_set_channel(timer_id_t, timer_channel_t,timer_com_t);

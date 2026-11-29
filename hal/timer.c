@@ -566,7 +566,10 @@ status_t timer_suspend(timer_id_t t){
   const HAL_FLASH timer_desc_t * d = &timers[t];
 
   if((d->caps & TIMER_CAP_ASYNC) && ( ASSR & _BV(AS2))) return STATUS_ERR_STATE;
-  
+
+  // PRR freezes the OC unit with the pin occupied (datasheet 9.9): disconnect
+  // first so the pins drop to their idle PORT level. state.com is kept.
+  *d->tccra &= (uint8_t)~TCCRA_COM_MASK;
   power_disable(d->prr_mask);
   state[t].suspended = true;
   return STATUS_OK;
@@ -578,8 +581,11 @@ status_t timer_resume(timer_id_t t){
   if (!state[t].suspended) return STATUS_OK;
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
-  // Timer state Frozen so no additional regs need to be written
+  // Timer state was frozen, only the outputs disconnected by timer_suspend come back
   power_enable(d->prr_mask);
+  if (state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~TCCRA_COM_MASK) | state[t].com);
+  }
 
   state[t].suspended = false;
 
