@@ -144,19 +144,20 @@ if (ntc_to_decicelsius(&ntc, adc_value, &t_dc) == STATUS_OK) {
 
 - Reads NTC and LDR, 8 ADC samples each, then a moving average over the
   last 16 (NTC) or 8 (LDR) passes.
-- Picks one of 4 stages from the NTC ADC value (thresholds 650 / 630 / 620,
-  hysteresis 4 counts). It steps up at once and steps down only after a
+- Converts the NTC value to °C and picks one of 4 stages (thresholds
+  25 / 27 / 29 °C, hysteresis 0.5 °C). It steps up at once and steps down only after a
   lower stage has been enough for 100 passes (about 10 s).
 - Fan PWM per stage: 0, 0, 210, 255 of 255, at 1 kHz. Starting from
   standstill the fan gets 300 ms at full power first.
-- An NTC reading outside 20..1000 or an ADC timeout selects the highest
-  stage (full cooling).
+- An NTC reading outside 20..1000, an ADC timeout or a failed temperature
+  conversion selects the highest stage (full cooling).
 - Stage LEDs show the stage as a bar; the white LED switches on in the dark
   (LDR hysteresis 400 / 480).
 - About every 500 ms it sends one line at 9600 baud, 8N1:
-  `T=23.4C  NTC=650 (roh 652)  LDR=400 (roh 401)  Stufe=2`.
-  The temperature is for the log only; the control uses ADC values. The NTC
-  parameters are defaults, not calibrated.
+  `T=<temp>C  NTC=<avg> (roh <raw>)  LDR=<avg> (roh <raw>)  Stufe=<0..3>`,
+  e.g. `T=23.0C  NTC=535 (roh 536) ... Stufe=0`.
+  The NTC parameters are defaults (10 kΩ, B = 3950), not calibrated against
+  a reference thermometer.
 - If a timer call for the fan fails, `check()` switches the fan off and
   stops the program.
 
@@ -177,11 +178,11 @@ Measured on 2026-12-09 with avr-gcc 16.1.0, avr-libc 2.3.2, `-Os`,
 
 | Section | Bytes |
 |---------|-------|
-| text    | 8416  |
+| text    | 8424  |
 | data    | 110   |
 | bss     | 56    |
 
-- Flash: 8526 B (text + data), 26 % of 32 KiB.
+- Flash: 8534 B (text + data), 26 % of 32 KiB.
 - Static RAM: 166 B (data + bss), 8 % of 2 KiB.
 - Not counted by `avr-size`: the two ring buffers on the heap, 84 B by
   calculation (14 B header + 2 B per entry + 2 B malloc header per block),
@@ -190,8 +191,7 @@ Measured on 2026-12-09 with avr-gcc 16.1.0, avr-libc 2.3.2, `-Os`,
 ## Tests and limitations
 
 There are no automated tests, no host tests and no CI. Testing is manual,
-on the hardware described above (the thresholds in `app/main.c` were tuned
-against real ADC readings). Error paths such as
+on the hardware described above: flashing, then reading the UART log. Error paths such as
 `STATUS_ERR_BUSY` or ADC timeouts have not been tested systematically.
 
 Known limitations:

@@ -16,22 +16,23 @@
 #include "filter.h"
 #include "ntc.h"
 
-//------------------- Einstellungen (ADC-Rohwerte 0..1023) -------------------
-// Thermistor nach GND, 10 kOhm nach 5 V: je WÄRMER, desto KLEINER der Wert.
-// abgeglichen: Raum ca. 690, mit Fingern bis ca. 617
+//------------------- Einstellungen -------------------
+// Thermistor nach GND, 10 kOhm nach 5 V: je WÄRMER, desto KLEINER der ADC-Wert.
+// Die Stufen schalten nach Temperatur in 0,1 °C (ntc_to_decicelsius).
 #define STAGE_COUNT     3
-static const uint16_t stage_on[STAGE_COUNT] = { 650, 630, 620 };
-#define TEMP_HYST       4     // erst so viel kühler wird zurückgeschaltet
+static const int16_t stage_on[STAGE_COUNT] = { 250, 270, 290 };  // 25 / 27 / 29 °C
+#define TEMP_HYST       5     // 0,5 °C: erst so viel kühler wird zurückgeschaltet
 #define HOLD_LOOPS      100   // ca. 10 s kühl genug, bevor zurückgeschaltet wird
-// Thermistor-Daten für die °C-Ausgabe im Log. Standardwerte: 10-kOhm-NTC, B = 3950,
-// 10 kOhm Vorwiderstand. Kalibrieren: r_nominal so anpassen, dass T im Log
-// mit einem Referenzthermometer übereinstimmt.
+// Thermistor-Daten. Standardwerte: 10-kOhm-NTC, B = 3950, 10 kOhm Vorwiderstand.
+// Kalibrieren: r_nominal so anpassen, dass T im Log mit einem
+// Referenzthermometer übereinstimmt.
 static const ntc_params_t NTC_PARAMS = {
   .r_series  = 10000.0f,
   .r_nominal = 10000.0f,
   .t_nominal = 25.0f,
   .beta      = 3950.0f,
 };
+// Sensorfehler am ADC-Rohwert (0..1023)
 #define NTC_MIN         20    // darunter: Kurzschluss
 #define NTC_MAX         1000  // darüber: Leitung offen
 
@@ -178,10 +179,10 @@ static bool sensor_read(adc_channel_t ch, buffer_t history,
   return ok && n > 0;
 }
 
-// Neue Wärmestufe 0..STAGE_COUNT mit Hysterese
-static uint8_t next_stage(uint8_t stage, uint16_t ntc){
-  while (stage < STAGE_COUNT && ntc <= stage_on[stage]) stage++;
-  while (stage > 0 && ntc > stage_on[stage - 1] + TEMP_HYST) stage--;
+// Neue Wärmestufe 0..STAGE_COUNT mit Hysterese, t_dc in 0,1 °C
+static uint8_t next_stage(uint8_t stage, int16_t t_dc){
+  while (stage < STAGE_COUNT && t_dc >= stage_on[stage]) stage++;
+  while (stage > 0 && t_dc < stage_on[stage - 1] - TEMP_HYST) stage--;
   return stage;
 }
 
@@ -239,11 +240,11 @@ int main(void){
     // sicherheitshalber volle Kühlung
     const bool ntc_ok = sensor_read(NTC_CHANNEL, ntc_history, &ntc_raw, &ntc)
                         && ntc_raw >= NTC_MIN && ntc_raw <= NTC_MAX;
-    const uint8_t new_stage = ntc_ok ? next_stage(stage, ntc) : STAGE_COUNT;
 
-    // Nur für das Log, die Regelung arbeitet weiter mit den ADC-Werten
+    // Temperatur aus dem geglätteten Wert; ohne gültige Temperatur volle Kühlung
     int16_t temp_dc = 0;
     const bool temp_ok = ntc_ok && ntc_to_decicelsius(&NTC_PARAMS, ntc, &temp_dc) == STATUS_OK;
+    const uint8_t new_stage = temp_ok ? next_stage(stage, temp_dc) : STAGE_COUNT;
 
 #if DEMO_LOOP
     // Fester Ablauf, der Thermistor wird nur angezeigt
