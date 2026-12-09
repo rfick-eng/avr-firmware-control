@@ -9,3 +9,9 @@ legacy/
 # Qt-Buildordner und persönliche Qt-Creator-Einstellungen
 wip/GUI/gui/build/
 *.user
+
+# Python
+__pycache__/
+
+# Lokale Claude-Code-Einstellungen
+.claude/
