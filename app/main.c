@@ -1,17 +1,7 @@
 // Automatischer Kühler: Thermistor steuert den Lüfter (L293D, Kanal 1),
-// LEDs zeigen den Temperaturbereich, die weiße LED leuchtet bei Dunkelheit.
-//
-// Ablauf, ohne feste Schwellen, misst sich jeden Zyklus neu:
-//  - Lüfter aus: Temperatur steigt. Kommt eine Weile kein neuer Höchstwert,
-//    ist das "rot": Lüfter an.
-//  - Lüfter an: Temperatur fällt. Kommt eine Weile kein neuer Tiefstwert,
-//    ist das "grün": Lüfter aus. So entsteht eine Endlosschleife.
-//  - Die LEDs zeigen die Lage zwischen letztem Tiefst- und Höchstwert:
-//    unteres Drittel grün, mittleres gelb, oberes rot.
-//  - Erster Zyklus (Ruhe, Test): alle drei LEDs blinken.
-//
+// LEDs zeigen die Wärmestufe, die weiße LED leuchtet bei Dunkelheit.
 // Sensorwerte werden über einen Ringpuffer (buffer.h) und einen gleitenden
-// Mittelwert (filter.h) geglättet, Messwerte gehen per UART raus.
+// Mittelwert (filter.h) geglättet, die Temperatur geht per UART raus.
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -28,6 +18,11 @@
 
 //------------------- Einstellungen -------------------
 // Thermistor nach GND, 10 kOhm nach 5 V: je WÄRMER, desto KLEINER der ADC-Wert.
+// Die Stufen schalten nach Temperatur in 0,1 °C (ntc_to_decicelsius).
+#define STAGE_COUNT     3
+static const int16_t stage_on[STAGE_COUNT] = { 250, 270, 290 };  // 25 / 27 / 29 °C
+#define TEMP_HYST       5     // 0,5 °C: erst so viel kühler wird zurückgeschaltet
+#define HOLD_LOOPS      100   // ca. 10 s kühl genug, bevor zurückgeschaltet wird
 // Thermistor-Daten. Standardwerte: 10-kOhm-NTC, B = 3950, 10 kOhm Vorwiderstand.
 // Kalibrieren: r_nominal so anpassen, dass T im Log mit einem
 // Referenzthermometer übereinstimmt.
@@ -41,14 +36,13 @@ static const ntc_params_t NTC_PARAMS = {
 #define NTC_MIN         20    // darunter: Kurzschluss
 #define NTC_MAX         1000  // darüber: Leitung offen
 
-// Zyklus, in Durchläufen zu je ca. 100 ms
-#define PHASE_MIN       30    // 3 s: jede Phase läuft mindestens so lange
-#define PHASE_STABLE    50    // 5 s ohne neuen Extremwert: Phase beenden
-#define PHASE_MAX       300   // 30 s: spätestens dann umschalten
-
 // LDR nach 5 V, 10 kOhm nach GND: je DUNKLER, desto KLEINER der Wert
 #define DARK_ON         400   // abgeglichen: dunkel ca. 300, hell 600-700
 #define DARK_OFF        480
+
+// Lüfter-PWM je Stufe (0..255). Stufe 0 und 1 (grün) = aus, ab gelb wird gekühlt
+static const uint8_t stage_speed[STAGE_COUNT + 1] = { 0, 0, 210, 255 };
+#define KICK_MS         300   // Anlaufschub mit voller Leistung
 
 #define PWM_HZ          1000UL  // L293D ist laut Datenblatt nur bis ca. 5 kHz ausgelegt
 #define SPEED_MAX       255
@@ -57,29 +51,44 @@ static const ntc_params_t NTC_PARAMS = {
 #define LDR_WINDOW      8     // 0,8 s
 #define LOOP_MS         100
 
+//------------------- Ablauf-Schleife -------------------
+#define DEMO_LOOP       0     // 1 = fester Ablauf, 0 = Kühler nach Thermistor
+#define PHASE_LOOPS     20    // Dauer je Schritt, ca. 2 s
+
+#if DEMO_LOOP
+typedef struct {
+  uint8_t leds;    // Anzahl leuchtender LEDs (grün, gelb, rot)
+  uint8_t speed;   // Lüfter-PWM
+} phase_t;
+
+static const phase_t demo[] = {
+  { 1,   0 },      // grün
+  { 2,   0 },      // gelb
+  { 3,   0 },      // rot
+  { 3, 255 },      // Lüfter rot
+  { 2, 210 },      // Lüfter gelb
+  { 1, 200 },      // Lüfter grün
+  { 0,   0 },      // Lüfter und LEDs zusammen aus
+};
+#endif
+
 //------------------- Pins -------------------
 static const gpio_id_t EN1_PIN = { GPIO_PORT_B, GPIO_PIN_Px1 }; // D9, OC1A
 static const gpio_id_t IN1_PIN = { GPIO_PORT_B, GPIO_PIN_Px0 }; // D8
 static const gpio_id_t IN2_PIN = { GPIO_PORT_D, GPIO_PIN_Px7 }; // D7
 
-// Temperaturbereiche, Index = zone_t
-typedef enum : uint8_t { ZONE_NONE, ZONE_GREEN, ZONE_YELLOW, ZONE_RED } zone_t;
-static const gpio_id_t zone_led[] = {
-  [ZONE_GREEN]  = { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 grün
-  [ZONE_YELLOW] = { GPIO_PORT_D, GPIO_PIN_Px3 },   // D3 gelb
-  [ZONE_RED]    = { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 rot
+static const gpio_id_t stage_led[STAGE_COUNT] = {
+  // Reihenfolge = Balken: zuerst grün, dann gelb, dann rot
+  { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 grün
+  { GPIO_PORT_D, GPIO_PIN_Px3 },   // D3 gelb
+  { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 rot
 };
 static const gpio_id_t LIGHT_LED = { GPIO_PORT_B, GPIO_PIN_Px5 }; // D13 weiß
 
 #define NTC_CHANNEL     ADC0    // A0
 #define LDR_CHANNEL     ADC1    // A1
 
-//------------------- Zustand -------------------
 static uint16_t pwm_top;        // TOP von Timer1, passend zu PWM_HZ
-static bool     fan_on;
-static zone_t   zone;
-static buffer_t ntc_history;
-static buffer_t ldr_history;
 
 //------------------- Lüfter -------------------
 // EN1 vom Timer trennen und auf LOW legen. Wirkt auch ohne initialisierten Timer.
@@ -130,13 +139,6 @@ static void check(status_t s){
   while (1) {}
 }
 
-// Lüfter an (volle Leistung) oder aus; schreibt die Hardware nur bei Änderung
-static void fan_set(bool on){
-  if (on == fan_on) return;
-  check(motor_set(on ? SPEED_MAX : 0));
-  fan_on = on;
-}
-
 //------------------- LEDs -------------------
 static void led_write(gpio_id_t led, bool on){
   if (on) GPIO_set_pin_high(led);
@@ -144,19 +146,8 @@ static void led_write(gpio_id_t led, bool on){
 }
 
 static void leds_init(void){
-  for (uint8_t z = ZONE_GREEN; z <= ZONE_RED; z++) GPIO_set_output(zone_led[z]);
+  for (uint8_t i = 0; i < STAGE_COUNT; i++) GPIO_set_output(stage_led[i]);
   GPIO_set_output(LIGHT_LED);
-}
-
-// Genau die LED des Bereichs an; ZONE_NONE = alle aus
-static void show_zone(zone_t z){
-  for (uint8_t i = ZONE_GREEN; i <= ZONE_RED; i++) led_write(zone_led[i], i == z);
-}
-
-// Während der Kalibrierung blinken alle drei LEDs (je 0,5 s an/aus)
-static void show_calibrating(uint16_t loop){
-  const bool on = (loop / 5u) % 2u == 0;
-  for (uint8_t i = ZONE_GREEN; i <= ZONE_RED; i++) led_write(zone_led[i], on);
 }
 
 //------------------- Sensoren -------------------
@@ -188,23 +179,14 @@ static bool sensor_read(adc_channel_t ch, buffer_t history,
   return ok && n > 0;
 }
 
-typedef struct {
-  bool     ok;       // gültige Temperatur in t_dc
-  uint16_t raw;      // ADC-Mittel dieses Durchlaufs
-  uint16_t smooth;   // gleitender Mittelwert
-  int16_t  t_dc;     // Temperatur in 0,1 °C
-} reading_t;
-
-// Sensorfehler werden am Rohwert erkannt, die Temperatur kommt aus dem geglätteten Wert
-static reading_t read_ntc(void){
-  reading_t r = {0};
-  const bool sensor_ok = sensor_read(NTC_CHANNEL, ntc_history, &r.raw, &r.smooth)
-                         && r.raw >= NTC_MIN && r.raw <= NTC_MAX;
-  r.ok = sensor_ok && ntc_to_decicelsius(&NTC_PARAMS, r.smooth, &r.t_dc) == STATUS_OK;
-  return r;
+// Neue Wärmestufe 0..STAGE_COUNT mit Hysterese, t_dc in 0,1 °C
+static uint8_t next_stage(uint8_t stage, int16_t t_dc){
+  while (stage < STAGE_COUNT && t_dc >= stage_on[stage]) stage++;
+  while (stage > 0 && t_dc < stage_on[stage - 1] - TEMP_HYST) stage--;
+  return stage;
 }
 
-//------------------- Ausgabe -------------------
+//------------------- Ausgabe zum Einstellen der Schwellen -------------------
 // Temperatur in 0,1 °C als "23.4" (ohne printf/float)
 static void print_temp(int16_t t_dc){
   char text[6];
@@ -226,56 +208,6 @@ static void print_value(const char *label, uint16_t value){
   (void)uart_print(text);
 }
 
-static void print_temp_label(const char *label, int16_t t_dc){
-  (void)uart_print(label);
-  print_temp(t_dc);
-  (void)uart_print("C");
-}
-
-//------------------- Ein Durchlauf -------------------
-// Gemeinsamer Rest jedes Durchlaufs: Licht, Log alle ca. 500 ms, Wartezeit.
-// phase steht vor jeder Logzeile, z. B. "Ruhe ", leer im Betrieb.
-// Format wird von tools/serial_echo.py gelesen: "T=23.4C  NTC=..."
-static void finish_loop(const char *phase, const reading_t *ntc){
-  static bool    dark  = false;
-  static uint8_t ticks = 0;
-  uint16_t ldr_raw = 0, ldr = 0;
-
-  if (sensor_read(LDR_CHANNEL, ldr_history, &ldr_raw, &ldr)){
-    if (ldr < DARK_ON)       dark = true;
-    else if (ldr > DARK_OFF) dark = false;
-    led_write(LIGHT_LED, dark);
-  }
-
-  if (++ticks >= 5){
-    ticks = 0;
-    (void)uart_print(phase);
-    if (ntc->ok) print_temp_label("T=", ntc->t_dc);
-    else         (void)uart_print("T=--.-C");
-    print_value("  NTC=", ntc->smooth);
-    print_value(" (roh ", ntc->raw);
-    print_value(")  LDR=", ldr);
-    print_value(" (roh ", ldr_raw);
-    (void)uart_print(")");
-    print_value("  Stufe=", zone);
-    print_value("  Luefter=", fan_on);
-    (void)uart_print("\r\n");
-  }
-
-  _delay_ms(LOOP_MS);
-}
-
-//------------------- Zyklus -------------------
-// Bereich der aktuellen Temperatur zwischen letztem Tiefst- und Höchstwert
-static zone_t zone_of(int16_t t, int16_t bottom, int16_t top){
-  const int16_t third = (int16_t)((top - bottom) / 3);
-  if (third <= 0)            return fan_on ? ZONE_RED : ZONE_GREEN;
-  if (t >= top - third)      return ZONE_RED;
-  if (t <= bottom + third)   return ZONE_GREEN;
-  return ZONE_YELLOW;
-}
-
-//------------------- Hauptprogramm -------------------
 int main(void){
   check(motor_init());
   leds_init();
@@ -287,54 +219,89 @@ int main(void){
   // Verläufe für die Glättung. Heap je Puffer: 14 Byte Verwaltung + 2 * Fenster,
   // plus 2 Byte malloc-Kopf je Block: 50 + 34 = 84 Byte (avr-size zählt das nicht).
   // Achtung: buffer_create() prüft malloc nicht, die NULL-Prüfung hier greift zu spät.
-  ntc_history = buffer_create(NTC_WINDOW);
-  ldr_history = buffer_create(LDR_WINDOW);
+  buffer_t ntc_history = buffer_create(NTC_WINDOW);
+  buffer_t ldr_history = buffer_create(LDR_WINDOW);
   if (ntc_history == NULL || ldr_history == NULL) check(STATUS_ERR_STATE);
 
-  int16_t  top = 0, bottom = 0;     // letzter Höchstwert (Lüfter aus) / Tiefstwert (an)
-  bool     have_top = false, have_bottom = false;
-  int16_t  extreme = 0;                 // Extremwert der laufenden Phase
-  uint16_t phase_loops = 0, since_extreme = 0;
-  fan_set(false);
+  uint8_t stage = 0;
+  bool    dark  = false;
+  uint8_t ticks = 0;
+  uint8_t cool  = 0;               // Durchläufe, in denen eine kleinere Stufe reicht
+#if DEMO_LOOP
+  uint8_t phase       = 0;
+  uint8_t phase_ticks = 0;
+#endif
 
-  while (1){
-    const reading_t r = read_ntc();
+  while(1){
+    uint16_t ntc_raw = 0, ntc = 0;
+    uint16_t ldr_raw = 0, ldr = 0;
 
-    if (!r.ok){
-      // Sensorfehler: sicherheitshalber volle Kühlung, Zyklus beginnt neu
-      fan_set(true);
-      phase_loops = 0;
-      show_zone(zone = ZONE_RED);
-      finish_loop("", &r);
-      continue;
+    // Sensorfehler sofort am Rohwert erkennen, nicht erst nach der Glättung:
+    // sicherheitshalber volle Kühlung
+    const bool ntc_ok = sensor_read(NTC_CHANNEL, ntc_history, &ntc_raw, &ntc)
+                        && ntc_raw >= NTC_MIN && ntc_raw <= NTC_MAX;
+
+    // Temperatur aus dem geglätteten Wert; ohne gültige Temperatur volle Kühlung
+    int16_t temp_dc = 0;
+    const bool temp_ok = ntc_ok && ntc_to_decicelsius(&NTC_PARAMS, ntc, &temp_dc) == STATUS_OK;
+    const uint8_t new_stage = temp_ok ? next_stage(stage, temp_dc) : STAGE_COUNT;
+
+#if DEMO_LOOP
+    // Fester Ablauf, der Thermistor wird nur angezeigt
+    (void)new_stage;
+    (void)cool;
+    if (phase_ticks == 0){
+      stage = demo[phase].leds;
+      check(motor_set(demo[phase].speed));
+    }
+    if (++phase_ticks >= PHASE_LOOPS){
+      phase_ticks = 0;
+      phase = (uint8_t)((phase + 1u) % (sizeof demo / sizeof demo[0]));
+    }
+#else
+    if (new_stage >= stage) cool = 0;
+    else if (cool < HOLD_LOOPS) cool++;
+
+    // Hochschalten sofort, zurückschalten erst nach der Nachlaufzeit
+    if (new_stage > stage || cool >= HOLD_LOOPS){
+      const uint8_t speed = stage_speed[new_stage];
+      if (stage_speed[stage] == 0 && speed > 0){  // aus dem Stand: kurz voll anschieben
+        check(motor_set(SPEED_MAX));
+        _delay_ms(KICK_MS);
+      }
+      check(motor_set(speed));
+      stage = new_stage;
+      cool  = 0;
+    }
+#endif
+    // Balkenanzeige: Stufe 1 = grün, 2 = grün + gelb, 3 = alle
+    for (uint8_t i = 0; i < STAGE_COUNT; i++) led_write(stage_led[i], i < stage);
+
+    if (sensor_read(LDR_CHANNEL, ldr_history, &ldr_raw, &ldr)){
+      if (ldr < DARK_ON)       dark = true;
+      else if (ldr > DARK_OFF) dark = false;
+      led_write(LIGHT_LED, dark);
     }
 
-    // Aus: auf neuen Höchstwert warten, an: auf neuen Tiefstwert
-    if (phase_loops == 0 || (fan_on ? r.t_dc < extreme : r.t_dc > extreme)){
-      extreme = r.t_dc;
-      since_extreme = 0;
-    } else {
-      since_extreme++;
+    if (++ticks >= 5){             // alle ca. 500 ms
+      ticks = 0;
+      // Format wird von tools/serial_echo.py gelesen: "T=23.4C  NTC=..."
+      (void)uart_print("T=");
+      if (temp_ok){
+        print_temp(temp_dc);
+        (void)uart_print("C");
+      } else {
+        (void)uart_print("--.-C");
+      }
+      print_value("  NTC=", ntc);
+      print_value(" (roh ", ntc_raw);
+      print_value(")  LDR=", ldr);
+      print_value(" (roh ", ldr_raw);
+      (void)uart_print(")");
+      print_value("  Stufe=", stage);
+      (void)uart_print("\r\n");
     }
-    phase_loops++;
 
-    if (phase_loops >= PHASE_MIN &&
-        (since_extreme >= PHASE_STABLE || phase_loops >= PHASE_MAX)){
-      if (fan_on){ bottom = extreme; have_bottom = true; }
-      else       { top    = extreme; have_top    = true; }
-      fan_set(!fan_on);
-      phase_loops = 0;
-    }
-
-    const char *label = "";
-    if (have_top && have_bottom){
-      zone = zone_of(r.t_dc, bottom, top);
-      show_zone(zone);
-    } else {
-      zone = ZONE_NONE;
-      show_calibrating(phase_loops);
-      label = have_top ? "Test " : "Ruhe ";
-    }
-    finish_loop(label, &r);
+    _delay_ms(LOOP_MS);
   }
 }
