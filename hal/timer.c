@@ -70,7 +70,11 @@ typedef struct {
   uint8_t wgm;          // current wgm value
   uint8_t prev_presc;   // last selected prescaler
   uint16_t top;         // last TOP written by timer_set_frequency
+  bool    running;      // clock selected by timer_start, cleared by timer_stop
+  uint8_t com;          // wanted COMnA/COMnB bits (TCCRnA 7:4), only connected while running
 } timer_state_t;
+
+#define TCCRA_COM_MASK  0xF0u   // COMnA1:0, COMnB1:0
 
 static_assert(sizeof(wgm_mode_t) == 2, "enum : uint8_t needs to work");
 
@@ -78,7 +82,16 @@ static_assert(sizeof(wgm_mode_t) == 2, "enum : uint8_t needs to work");
 
 static timer_state_t state[HAL_TIMER_COUNT];
 
-static volatile timer_callback_t cb;
+// One callback per timer and interrupt source, read by the ISRs below
+static timer_callback_t volatile callbacks[HAL_TIMER_COUNT][TIMER_IRQ_COUNT];
+
+// Enable bit in TIMSKn = flag bit in TIFRn, identical for all three timers
+static const uint8_t irq_bit[TIMER_IRQ_COUNT] = {
+  [TIMER_IRQ_OVF]   = TOIE1,
+  [TIMER_IRQ_COMPA] = OCIE1A,
+  [TIMER_IRQ_COMPB] = OCIE1B,
+  [TIMER_IRQ_CAPT]  = ICIE1,
+};
 
 //-----------------LOOKUP-TABLES---------------------
 // Uses CS1x for both Timer0 and Timer1, this works because the bit positions are the same
@@ -220,6 +233,7 @@ static_assert(ARRAY_SIZE(timers) == HAL_TIMER_COUNT);
 
 //-------------LOOKUP-TABLES-END--------------------
 
+/** Common precondition of the public functions: valid id, claimed, not suspended. */
 static status_t check_ready(timer_id_t t) {
   if (t >= HAL_TIMER_COUNT)  return STATUS_ERR_PARAM;
   if (!state[t].in_use)      return STATUS_ERR_STATE;
@@ -227,6 +241,12 @@ static status_t check_ready(timer_id_t t) {
   return STATUS_OK;
 }
 
+/**
+ * Writes a timer register. 16-bit (Timer1): one volatile 16-bit store, which
+ * avr-gcc emits high byte first as the datasheet requires (TEMP register);
+ * atomic, because all 16-bit registers share one TEMP. 8-bit: low byte only.
+ * @p reg is the low-byte address from the descriptor.
+ */
 static void reg_write(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg, uint16_t v) {
   if (d->caps & TIMER_CAP_16BIT) {
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
@@ -237,6 +257,15 @@ static void reg_write(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg, uin
   }
 }
 
+/** All interrupt flag bits of this timer in TIFRn (TOV, OCFA, OCFB, ICF1 on Timer1). */
+static uint8_t timer_irq_flags(const HAL_FLASH timer_desc_t *d){
+  // Bit positions are identical for TIFR0/1/2
+  uint8_t mask = (uint8_t)(_BV(TOV1) | _BV(OCF1A) | _BV(OCF1B));
+  if (d->caps & TIMER_CAP_ICR) mask |= _BV(ICF1);
+  return mask;
+}
+
+/** Counterpart of reg_write (low byte first, atomic). Currently unused. */
 static uint16_t reg_read(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg){
   if(d->caps & TIMER_CAP_16BIT){
     uint16_t v;
@@ -257,16 +286,22 @@ status_t timer_init(timer_id_t t){
 
   power_enable(d->prr_mask);
 
+  *d->timsk = 0;               // No Interrupts (first, per datasheet clock-switch procedure)
+  // Timer2: back to synchronous clk_I/O. Changing AS2 may corrupt TCNT2/OCR2x/TCCR2x,
+  // all of them are rewritten below.
+  if (d->caps & TIMER_CAP_ASYNC) ASSR = 0;   // AS2 = 0, EXCLK = 0
   *d->tccrb = 0;               // Clock stop, WGMn2/WGM13 = 0
-  *d->timsk = 0;               // No Interrupts
   *d->tccra = 0;               // COM-Bits, WGMn1:0
   *d->focr  = 0;
-  reg_write(d, d->tcnt, 0);    
+  reg_write(d, d->tcnt, 0);
   reg_write(d, d->ocra, 0);
   reg_write(d, d->ocrb, 0);
-  *d->tifr  = 0xFF;
-  
-  state[t] = (timer_state_t){ .in_use = true };
+  if (d->caps & TIMER_CAP_ICR) reg_write(d, (volatile uint8_t *)&ICR1, 0);
+  // Writing 1 clears a flag; reserved bits are left at 0
+  *d->tifr  = timer_irq_flags(d);
+
+  // WGM 0 = Normal mode with fixed TOP, same state timer_set_mode(NORMAL, TOP_MAX) gives
+  state[t] = (timer_state_t){ .in_use = true, .top = d->top_max };
 
   return STATUS_OK;
 }
@@ -277,15 +312,16 @@ status_t timer_deinit(timer_id_t t){
 
   const HAL_FLASH timer_desc_t *d = &timers[t];
 
-  power_enable(d->prr_mask); // if supended, so registers can be written
+  power_enable(d->prr_mask); // if suspended, so registers can be written
 
+  *d->timsk = 0;               // No Interrupts, first: nothing can fire while stopping
   *d->tccrb = 0;               // Clock stop, WGMn2/WGM13 = 0
-  *d->timsk = 0;               // No Interrupts
   *d->tccra = 0;               // COM-Bits, WGMn1:0
   *d->focr  = 0;
-  *d->tifr  = 0xFF;
+  *d->tifr  = timer_irq_flags(d);
 
-  if(t == HAL_TIMER_1) cb = nullptr; // TODO: per-timer/per-IRQ callbacks
+  // Interrupts are off, so no ISR reads these while they are cleared
+  for (uint8_t i = 0; i < TIMER_IRQ_COUNT; i++) callbacks[t][i] = nullptr;
 
   power_disable(d->prr_mask);
 
@@ -294,9 +330,42 @@ status_t timer_deinit(timer_id_t t){
   return STATUS_OK;
 }
 
+/** Splits the 4-bit WGM value: bits 1:0 -> TCCRnA WGMn1:0, bits 3:2 -> TCCRnB bits 4:3. */
 static void write_wgm(const HAL_FLASH timer_desc_t * d,uint8_t wgm){
   *d->tccra = (uint8_t)(*d->tccra & (uint8_t)~0x03) | (wgm & 0x03);
   *d->tccrb = (uint8_t)(*d->tccrb & (uint8_t)~0x18) | ((wgm & 0x0C) << 1);
+}
+
+/**
+ * Is compare output mode @p com valid on @p channel in WGM mode @p wgm?
+ *
+ * Datasheet COM tables (14-3..14-7, 15-3/15-4, 17-3..17-7): in PWM modes
+ * TOGGLE only works on channel A, and only when TOP is OCRnA (Timer1 Fast PWM
+ * also with TOP = ICR1, mode 14). Elsewhere OCnA would silently stay
+ * disconnected; on channel B it is reserved (Timer0/2) or has no effect (Timer1).
+ *
+ * @retval STATUS_OK               valid
+ * @retval STATUS_ERR_PARAM        TOGGLE on channel B in a PWM mode
+ * @retval STATUS_ERR_UNSUPPORTED  TOGGLE on channel A in a PWM mode without OCRnA TOP
+ */
+static status_t check_com(timer_id_t t, uint8_t wgm, timer_channel_t channel, timer_com_t com){
+  if (com != TIMER_COM_TOGGLE) return STATUS_OK;
+
+  const wgm_mode_t m = timers[t].timer_mode_table[wgm];
+  const bool pwm = m.mode == TIMER_MODE_FAST_PWM || m.mode == TIMER_MODE_PHASE_CORRECT_PWM
+                || m.mode == TIMER_MODE_PHASE_FREQ_CORRECT_PWM;
+  if (!pwm) return STATUS_OK;
+
+  if (channel == TIMER_CH_B) return STATUS_ERR_PARAM;
+  if (m.top_value == TIMER_TOP_OCRA) return STATUS_OK;
+  if (t == HAL_TIMER_1 && m.mode == TIMER_MODE_FAST_PWM && m.top_value == TIMER_TOP_ICR1) return STATUS_OK;
+  return STATUS_ERR_UNSUPPORTED;
+}
+
+/** COM setting of @p channel stored by timer_set_channel. */
+static timer_com_t stored_com(timer_id_t t, timer_channel_t channel){
+  const uint8_t shift = (channel == TIMER_CH_A) ? 6 : 4;
+  return (timer_com_t)((state[t].com >> shift) & 0x03u);
 }
 
 status_t timer_set_mode(timer_id_t t , timer_mode_t mode,timer_top_t top){
@@ -306,23 +375,28 @@ status_t timer_set_mode(timer_id_t t , timer_mode_t mode,timer_top_t top){
   uint8_t wgm =  0;
   const HAL_FLASH timer_desc_t *  d = &timers[t];
   for(; wgm<d->timer_mode_table_count;wgm++){
-    if(d->timer_mode_table[wgm].mode == mode &&d->timer_mode_table[wgm].top_value == top){
-      write_wgm(d,wgm);
-      state[t].wgm=wgm;
-      // Fixed-TOP modes: TOP is known now. OCRnA/ICR1 modes: 0 = unknown until
-      // timer_set_frequency writes it (also clears a stale TOP from the previous mode).
-      switch(top){
-        case TIMER_TOP_0X00FF: state[t].top = 0x00FF; break;
-        case TIMER_TOP_0X01FF: state[t].top = 0x01FF; break;
-        case TIMER_TOP_0X03FF: state[t].top = 0x03FF; break;
-        case TIMER_TOP_MAX:    state[t].top = d->top_max; break;
-        default:               state[t].top = 0; break;
-      }
-      return STATUS_OK;
-    }
+    if(d->timer_mode_table[wgm].mode == mode &&d->timer_mode_table[wgm].top_value == top) break;
+  }
+  if (wgm >= d->timer_mode_table_count) return STATUS_ERR_UNSUPPORTED;
+
+  // Outputs set up with timer_set_channel must stay valid in the new mode
+  if (check_com(t, wgm, TIMER_CH_A, stored_com(t, TIMER_CH_A)) != STATUS_OK ||
+      check_com(t, wgm, TIMER_CH_B, stored_com(t, TIMER_CH_B)) != STATUS_OK){
+    return STATUS_ERR_STATE;
   }
 
-  return  STATUS_ERR_UNSUPPORTED;
+  write_wgm(d,wgm);
+  state[t].wgm=wgm;
+  // Fixed-TOP modes: TOP is known now. OCRnA/ICR1 modes: 0 = unknown until
+  // timer_set_frequency writes it (also clears a stale TOP from the previous mode).
+  switch(top){
+    case TIMER_TOP_0X00FF: state[t].top = 0x00FF; break;
+    case TIMER_TOP_0X01FF: state[t].top = 0x01FF; break;
+    case TIMER_TOP_0X03FF: state[t].top = 0x03FF; break;
+    case TIMER_TOP_MAX:    state[t].top = d->top_max; break;
+    default:               state[t].top = 0; break;
+  }
+  return STATUS_OK;
 }
 
 /**
@@ -478,16 +552,54 @@ status_t timer_start(timer_id_t t, uint16_t prescaler){
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
 
-  *d->tccrb = (uint8_t)((*d->tccrb & (uint8_t)~d->cs_mask) | d->pre_bits[state[t].prev_presc]);
+  uint8_t idx = state[t].prev_presc;        // 0 = keep set_frequency's choice
+  if(prescaler != 0){
+    bool found = false;
+    for(uint8_t i = 0;i < d->pre_count;i++){
+      if(d->pre_val[i] == prescaler){
+        idx = i;
+        found = true;
+        break;
+      }
+    }
+    if(!found) return STATUS_ERR_PARAM;
+  }
+  state[t].prev_presc = idx;
+
+  // Reconnect the outputs configured by timer_set_channel, then give the counter its clock
+  if (!state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~TCCRA_COM_MASK) | state[t].com);
+    state[t].running = true;
+  }
+  *d->tccrb = (uint8_t)((*d->tccrb & (uint8_t)~d->cs_mask) | d->pre_bits[idx]);
 
   return STATUS_OK;
 }
+
+/** Clock off and OC outputs disconnected: pins fall back to their PORT (idle) level. */
+static void halt(const HAL_FLASH timer_desc_t *d){
+  *d->tccrb &= (uint8_t)~d->cs_mask;
+  *d->tccra &= (uint8_t)~TCCRA_COM_MASK;
+}
+
 status_t timer_stop(timer_id_t t){
-  status_t stat = check_ready(t);
-  if(stat != STATUS_OK) return stat;
+  if (t >= HAL_TIMER_COUNT) return STATUS_ERR_PARAM;
+  if (!state[t].in_use)     return STATUS_ERR_STATE;
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
-  *d->tccrb &= (uint8_t) ~d->cs_mask;
+
+  if (state[t].suspended){
+    // Registers are only writable with the module clock on; the counter may
+    // advance a few CPU cycles before the CS bits are cleared.
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+      power_enable(d->prr_mask);
+      halt(d);
+      power_disable(d->prr_mask);
+    }
+  } else {
+    halt(d);
+  }
+  state[t].running = false;
 
   return STATUS_OK;
 }
@@ -500,7 +612,10 @@ status_t timer_suspend(timer_id_t t){
   const HAL_FLASH timer_desc_t * d = &timers[t];
 
   if((d->caps & TIMER_CAP_ASYNC) && ( ASSR & _BV(AS2))) return STATUS_ERR_STATE;
-  
+
+  // PRR freezes the OC unit with the pin occupied (datasheet 9.9): disconnect
+  // first so the pins drop to their idle PORT level. state.com is kept.
+  *d->tccra &= (uint8_t)~TCCRA_COM_MASK;
   power_disable(d->prr_mask);
   state[t].suspended = true;
   return STATUS_OK;
@@ -512,8 +627,11 @@ status_t timer_resume(timer_id_t t){
   if (!state[t].suspended) return STATUS_OK;
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
-  // Timer state Frozen so no additional regs need to be written
+  // Timer state was frozen, only the outputs disconnected by timer_suspend come back
   power_enable(d->prr_mask);
+  if (state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~TCCRA_COM_MASK) | state[t].com);
+  }
 
   state[t].suspended = false;
 
@@ -527,17 +645,25 @@ status_t timer_set_channel(timer_id_t t, timer_channel_t channel,timer_com_t com
 
   const HAL_FLASH timer_desc_t * d = &timers[t];
   const uint8_t shift = (channel == TIMER_CH_A) ? 6 : 4;
-  timer_mode_t mode =  d->timer_mode_table[state[t].wgm].mode;
-  const bool pwm = mode == TIMER_MODE_FAST_PWM || mode == TIMER_MODE_PHASE_CORRECT_PWM
-              || mode == TIMER_MODE_PHASE_FREQ_CORRECT_PWM;
-  if (channel == TIMER_CH_B && com == TIMER_COM_TOGGLE && pwm) return STATUS_ERR_PARAM;
-  // Pin first, so it does not glitch the wrong way once the OC unit takes over
+  s = check_com(t, state[t].wgm, channel, com);
+  if (s != STATUS_OK) return s;
+  // Pin first, so it does not glitch the wrong way once the OC unit takes over.
+  // Its PORT level is the idle level whenever the output is disconnected
+  // (timer stopped): high for inverting (SET), otherwise low.
   if(com != TIMER_COM_DISCONNECTED){
-    s = GPIO_set_output(d->oc_pin[channel]);   // check the real signature in gpio.h
+    const gpio_id_t pin = d->oc_pin[channel];
+    s = (com == TIMER_COM_SET) ? GPIO_set_pin_high(pin) : GPIO_set_pin_low(pin);
+    if (s != STATUS_OK) return s;
+    s = GPIO_set_output(pin);
     if (s != STATUS_OK) return s;
   }
 
-  *d->tccra = (uint8_t)((*d->tccra & ~(0x03u << shift)) | ((uint8_t)com << shift));
+  const uint8_t field = (uint8_t)(0x03u << shift);
+  state[t].com = (uint8_t)((state[t].com & (uint8_t)~field) | ((uint8_t)com << shift));
+  // Stopped timer: keep the output disconnected, timer_start connects it
+  if (state[t].running){
+    *d->tccra = (uint8_t)((*d->tccra & (uint8_t)~field) | ((uint8_t)com << shift));
+  }
   return STATUS_OK;
 } 
 
@@ -548,11 +674,72 @@ status_t timer_set_duty(timer_id_t t, timer_channel_t ch, uint16_t value){
   if (state[t].top == 0) return STATUS_ERR_STATE;   // TOP not set yet: call timer_set_frequency first
   if (value > state[t].top) return STATUS_ERR_PARAM;
   const HAL_FLASH timer_desc_t *d = &timers[t];
-  reg_write(d, ch == TIMER_CH_A ? d->ocra : d->ocrb, value); // Signatur prüfen
+  reg_write(d, ch == TIMER_CH_A ? d->ocra : d->ocrb, value);
   return STATUS_OK;
 }
 
-ISR(TIMER1_COMPA_vect) {
-  timer_callback_t f = cb;
+//------------------- Interrupts -------------------
+
+/** Precondition of attach/detach: ready timer, valid source, CAPT only with ICR. */
+static status_t check_irq(timer_id_t t, timer_irq_t irq){
+  status_t s = check_ready(t);
+  if (s != STATUS_OK) return s;
+  if (irq >= TIMER_IRQ_COUNT) return STATUS_ERR_PARAM;
+  if (irq == TIMER_IRQ_CAPT && !(timers[t].caps & TIMER_CAP_ICR)) return STATUS_ERR_UNSUPPORTED;
+  return STATUS_OK;
+}
+
+status_t timer_attach_irq(timer_id_t t, timer_irq_t irq, timer_callback_t callback){
+  status_t s = check_irq(t, irq);
+  if (s != STATUS_OK) return s;
+  if (callback == nullptr) return STATUS_ERR_PARAM;
+
+  const HAL_FLASH timer_desc_t *d = &timers[t];
+  const uint8_t bit = (uint8_t)_BV(irq_bit[irq]);
+
+  // Pointer (2 bytes) and enable bit change together, an ISR never sees half of it
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+    callbacks[t][irq] = callback;
+    // Newly enabled: drop a stale flag so the callback does not fire at once.
+    // Already enabled (callback replaced): keep a pending event.
+    if (!(*d->timsk & bit)) *d->tifr = bit;
+    *d->timsk |= bit;
+  }
+  return STATUS_OK;
+}
+
+status_t timer_detach_irq(timer_id_t t, timer_irq_t irq){
+  status_t s = check_irq(t, irq);
+  if (s != STATUS_OK) return s;
+
+  const HAL_FLASH timer_desc_t *d = &timers[t];
+  const uint8_t bit = (uint8_t)_BV(irq_bit[irq]);
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
+    *d->timsk &= (uint8_t)~bit;
+    callbacks[t][irq] = nullptr;
+  }
+  return STATUS_OK;
+}
+
+/** Called by every timer ISR: runs the attached callback, if any. */
+static inline void dispatch(timer_id_t t, timer_irq_t irq){
+  const timer_callback_t f = callbacks[t][irq];
   if (f != nullptr) f();
 }
+
+// All 10 vectors are always linked (about 70 bytes each), see timer_attach_irq
+#define TIMER_ISR(vector, t, irq) ISR(vector) { dispatch(t, irq); }
+
+TIMER_ISR(TIMER0_OVF_vect,   HAL_TIMER_0, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER0_COMPA_vect, HAL_TIMER_0, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER0_COMPB_vect, HAL_TIMER_0, TIMER_IRQ_COMPB)
+
+TIMER_ISR(TIMER1_OVF_vect,   HAL_TIMER_1, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER1_COMPA_vect, HAL_TIMER_1, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER1_COMPB_vect, HAL_TIMER_1, TIMER_IRQ_COMPB)
+TIMER_ISR(TIMER1_CAPT_vect,  HAL_TIMER_1, TIMER_IRQ_CAPT)
+
+TIMER_ISR(TIMER2_OVF_vect,   HAL_TIMER_2, TIMER_IRQ_OVF)
+TIMER_ISR(TIMER2_COMPA_vect, HAL_TIMER_2, TIMER_IRQ_COMPA)
+TIMER_ISR(TIMER2_COMPB_vect, HAL_TIMER_2, TIMER_IRQ_COMPB)

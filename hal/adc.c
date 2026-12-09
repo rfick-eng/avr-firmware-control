@@ -17,6 +17,8 @@ inline uint16_t ADC_fetch_conversion(void){
     ADCL mit den unteren 8 bit
     ADCH mit den oberen 2 bit
     */
+    // NOTE: C does not fix the evaluation order of the two operands of '|';
+    // avr-gcc currently reads ADCL first (see docs/to-fix).
     return ADCL/*unteren 8 bit und mus nach datenblatt zuerst gelesen werden weil sonst 'alter ADC' wert*/ | (ADCH<<8)/*oberen 2 Bit von ADCH*/;
 }
 
@@ -44,6 +46,7 @@ status_t ADC_poll(adc_channel_t channel, uint16_t *result){
     return STATUS_OK;
 }
 
+// Ends with sei(): enables global interrupts even if they were off before
 void ADC_enable_interrupt(void){
     cli();
     ADCSRA |= (1<<ADIE);

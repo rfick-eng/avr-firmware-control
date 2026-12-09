@@ -1,5 +1,7 @@
 // Automatischer Kühler: Thermistor steuert den Lüfter (L293D, Kanal 1),
 // LEDs zeigen die Wärmestufe, die weiße LED leuchtet bei Dunkelheit.
+// Sensorwerte werden über einen Ringpuffer (buffer.h) und einen gleitenden
+// Mittelwert (filter.h) geglättet, die Temperatur geht per UART raus.
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -10,14 +12,27 @@
 #include "adc.h"
 #include "uart.h"
 #include "board_config.h"
+#include "buffer.h"
+#include "filter.h"
+#include "ntc.h"
 
-//------------------- Einstellungen (ADC-Rohwerte 0..1023) -------------------
-// Thermistor nach GND, 10 kOhm nach 5 V: je WÄRMER, desto KLEINER der Wert.
-// abgeglichen: Raum ca. 690, mit Fingern bis ca. 617
+//------------------- Einstellungen -------------------
+// Thermistor nach GND, 10 kOhm nach 5 V: je WÄRMER, desto KLEINER der ADC-Wert.
+// Die Stufen schalten nach Temperatur in 0,1 °C (ntc_to_decicelsius).
 #define STAGE_COUNT     3
-static const uint16_t stage_on[STAGE_COUNT] = { 650, 630, 620 };
-#define TEMP_HYST       4     // erst so viel kühler wird zurückgeschaltet
+static const int16_t stage_on[STAGE_COUNT] = { 250, 270, 290 };  // 25 / 27 / 29 °C
+#define TEMP_HYST       5     // 0,5 °C: erst so viel kühler wird zurückgeschaltet
 #define HOLD_LOOPS      100   // ca. 10 s kühl genug, bevor zurückgeschaltet wird
+// Thermistor-Daten. Standardwerte: 10-kOhm-NTC, B = 3950, 10 kOhm Vorwiderstand.
+// Kalibrieren: r_nominal so anpassen, dass T im Log mit einem
+// Referenzthermometer übereinstimmt.
+static const ntc_params_t NTC_PARAMS = {
+  .r_series  = 10000.0f,
+  .r_nominal = 10000.0f,
+  .t_nominal = 25.0f,
+  .beta      = 3950.0f,
+};
+// Sensorfehler am ADC-Rohwert (0..1023)
 #define NTC_MIN         20    // darunter: Kurzschluss
 #define NTC_MAX         1000  // darüber: Leitung offen
 
@@ -31,11 +46,13 @@ static const uint8_t stage_speed[STAGE_COUNT + 1] = { 0, 0, 210, 255 };
 
 #define PWM_HZ          1000UL  // L293D ist laut Datenblatt nur bis ca. 5 kHz ausgelegt
 #define SPEED_MAX       255
-#define SAMPLES         8
+#define SAMPLES         8     // ADC-Messungen pro Durchlauf (gegen PWM-Störungen)
+#define NTC_WINDOW      16    // gleitender Mittelwert über 16 Durchläufe = 1,6 s
+#define LDR_WINDOW      8     // 0,8 s
 #define LOOP_MS         100
 
 //------------------- Ablauf-Schleife -------------------
-#define DEMO_LOOP       1     // 1 = fester Ablauf, 0 = Kühler nach Thermistor
+#define DEMO_LOOP       0     // 1 = fester Ablauf, 0 = Kühler nach Thermistor
 #define PHASE_LOOPS     20    // Dauer je Schritt, ca. 2 s
 
 #if DEMO_LOOP
@@ -61,9 +78,10 @@ static const gpio_id_t IN1_PIN = { GPIO_PORT_B, GPIO_PIN_Px0 }; // D8
 static const gpio_id_t IN2_PIN = { GPIO_PORT_D, GPIO_PIN_Px7 }; // D7
 
 static const gpio_id_t stage_led[STAGE_COUNT] = {
-  { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 grün
+  // Reihenfolge = Balken: zuerst grün, dann gelb, dann rot
+  { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 grün
   { GPIO_PORT_D, GPIO_PIN_Px3 },   // D3 gelb
-  { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 rot
+  { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 rot
 };
 static const gpio_id_t LIGHT_LED = { GPIO_PORT_B, GPIO_PIN_Px5 }; // D13 weiß
 
@@ -100,7 +118,7 @@ static status_t motor_init(void){
   // timer_set_frequency liefert TOP nicht zurück: Prescaler 1, Fast PWM
   pwm_top = (uint16_t)(F_CPU / actual_hz - 1u);
 
-  return timer_start(HAL_TIMER_1, 1);
+  return timer_start(HAL_TIMER_1, 0);   // 0 = prescaler from timer_set_frequency
 }
 
 // speed: 0 (aus) ... 255
@@ -146,14 +164,43 @@ static status_t adc_average(adc_channel_t ch, uint16_t *result){
   return STATUS_OK;
 }
 
-// Neue Wärmestufe 0..STAGE_COUNT mit Hysterese
-static uint8_t next_stage(uint8_t stage, uint16_t ntc){
-  while (stage < STAGE_COUNT && ntc <= stage_on[stage]) stage++;
-  while (stage > 0 && ntc > stage_on[stage - 1] + TEMP_HYST) stage--;
+// Misst einen Sensor und glättet über die letzten Durchläufe.
+// raw:    Mittel der SAMPLES Messungen dieses Durchlaufs (für die Fehlererkennung)
+// smooth: gleitender Mittelwert der letzten Werte im Verlauf (für die Regelung)
+// Rückgabe false: Messung fehlgeschlagen oder noch kein Wert im Verlauf.
+static bool sensor_read(adc_channel_t ch, buffer_t history,
+                        uint16_t *raw, uint16_t *smooth){
+  const bool ok = adc_average(ch, raw) == STATUS_OK;
+  if (ok) buffer_insert(history, *raw);
+
+  // Nur über vorhandene Werte mitteln: kein INVALID_VAL, keine Division durch 0
+  const uint16_t n = buffer_getlen(history);
+  if (n > 0) *smooth = filter_moving_average(history, n);
+  return ok && n > 0;
+}
+
+// Neue Wärmestufe 0..STAGE_COUNT mit Hysterese, t_dc in 0,1 °C
+static uint8_t next_stage(uint8_t stage, int16_t t_dc){
+  while (stage < STAGE_COUNT && t_dc >= stage_on[stage]) stage++;
+  while (stage > 0 && t_dc < stage_on[stage - 1] - TEMP_HYST) stage--;
   return stage;
 }
 
 //------------------- Ausgabe zum Einstellen der Schwellen -------------------
+// Temperatur in 0,1 °C als "23.4" (ohne printf/float)
+static void print_temp(int16_t t_dc){
+  char text[6];
+  if (t_dc < 0){
+    (void)uart_print("-");
+    t_dc = (int16_t)-t_dc;
+  }
+  utoa((unsigned)t_dc / 10u, text, 10);
+  (void)uart_print(text);
+  (void)uart_print(".");
+  utoa((unsigned)t_dc % 10u, text, 10);
+  (void)uart_print(text);
+}
+
 static void print_value(const char *label, uint16_t value){
   char text[6];
   utoa(value, text, 10);
@@ -169,6 +216,13 @@ int main(void){
   uart_config_t uart = get_config()->uart;
   uart_init(&uart);
 
+  // Verläufe für die Glättung. Heap je Puffer: 14 Byte Verwaltung + 2 * Fenster,
+  // plus 2 Byte malloc-Kopf je Block: 50 + 34 = 84 Byte (avr-size zählt das nicht).
+  // Achtung: buffer_create() prüft malloc nicht, die NULL-Prüfung hier greift zu spät.
+  buffer_t ntc_history = buffer_create(NTC_WINDOW);
+  buffer_t ldr_history = buffer_create(LDR_WINDOW);
+  if (ntc_history == NULL || ldr_history == NULL) check(STATUS_ERR_STATE);
+
   uint8_t stage = 0;
   bool    dark  = false;
   uint8_t ticks = 0;
@@ -179,13 +233,18 @@ int main(void){
 #endif
 
   while(1){
-    uint16_t ntc = 0;
-    uint16_t ldr = 0;
+    uint16_t ntc_raw = 0, ntc = 0;
+    uint16_t ldr_raw = 0, ldr = 0;
 
-    // Sensorfehler: sicherheitshalber volle Kühlung
-    const bool ntc_ok = adc_average(NTC_CHANNEL, &ntc) == STATUS_OK
-                        && ntc >= NTC_MIN && ntc <= NTC_MAX;
-    const uint8_t new_stage = ntc_ok ? next_stage(stage, ntc) : STAGE_COUNT;
+    // Sensorfehler sofort am Rohwert erkennen, nicht erst nach der Glättung:
+    // sicherheitshalber volle Kühlung
+    const bool ntc_ok = sensor_read(NTC_CHANNEL, ntc_history, &ntc_raw, &ntc)
+                        && ntc_raw >= NTC_MIN && ntc_raw <= NTC_MAX;
+
+    // Temperatur aus dem geglätteten Wert; ohne gültige Temperatur volle Kühlung
+    int16_t temp_dc = 0;
+    const bool temp_ok = ntc_ok && ntc_to_decicelsius(&NTC_PARAMS, ntc, &temp_dc) == STATUS_OK;
+    const uint8_t new_stage = temp_ok ? next_stage(stage, temp_dc) : STAGE_COUNT;
 
 #if DEMO_LOOP
     // Fester Ablauf, der Thermistor wird nur angezeigt
@@ -218,7 +277,7 @@ int main(void){
     // Balkenanzeige: Stufe 1 = grün, 2 = grün + gelb, 3 = alle
     for (uint8_t i = 0; i < STAGE_COUNT; i++) led_write(stage_led[i], i < stage);
 
-    if (adc_average(LDR_CHANNEL, &ldr) == STATUS_OK){
+    if (sensor_read(LDR_CHANNEL, ldr_history, &ldr_raw, &ldr)){
       if (ldr < DARK_ON)       dark = true;
       else if (ldr > DARK_OFF) dark = false;
       led_write(LIGHT_LED, dark);
@@ -226,8 +285,19 @@ int main(void){
 
     if (++ticks >= 5){             // alle ca. 500 ms
       ticks = 0;
-      print_value("NTC=", ntc);
-      print_value("  LDR=", ldr);
+      // Format wird von tools/serial_echo.py gelesen: "T=23.4C  NTC=..."
+      (void)uart_print("T=");
+      if (temp_ok){
+        print_temp(temp_dc);
+        (void)uart_print("C");
+      } else {
+        (void)uart_print("--.-C");
+      }
+      print_value("  NTC=", ntc);
+      print_value(" (roh ", ntc_raw);
+      print_value(")  LDR=", ldr);
+      print_value(" (roh ", ldr_raw);
+      (void)uart_print(")");
       print_value("  Stufe=", stage);
       (void)uart_print("\r\n");
     }
