@@ -77,9 +77,10 @@ static const gpio_id_t IN1_PIN = { GPIO_PORT_B, GPIO_PIN_Px0 }; // D8
 static const gpio_id_t IN2_PIN = { GPIO_PORT_D, GPIO_PIN_Px7 }; // D7
 
 static const gpio_id_t stage_led[STAGE_COUNT] = {
-  { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 grün
+  // Reihenfolge = Balken: zuerst grün, dann gelb, dann rot
+  { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 grün
   { GPIO_PORT_D, GPIO_PIN_Px3 },   // D3 gelb
-  { GPIO_PORT_D, GPIO_PIN_Px4 },   // D4 rot
+  { GPIO_PORT_D, GPIO_PIN_Px2 },   // D2 rot
 };
 static const gpio_id_t LIGHT_LED = { GPIO_PORT_B, GPIO_PIN_Px5 }; // D13 weiß
 

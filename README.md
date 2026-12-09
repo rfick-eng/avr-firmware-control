@@ -9,7 +9,7 @@ Modular hardware abstraction layer for the ATmega328P, written in C23
 - NTC thermistor (10 kΩ assumed, B = 3950) to GND, 10 kΩ to 5 V, on A0
 - LDR to 5 V, 10 kΩ to GND, on A1
 - DC fan through an L293D: EN1 = D9 (OC1A, PWM), IN1 = D8, IN2 = D7
-- Stage LEDs: D2 green, D3 yellow, D4 red; light LED (white): D13
+- Stage LEDs: D4 green, D3 yellow, D2 red; light LED (white): D13
 
 <!-- TODO: Foto -->
 <!-- TODO: Schaltplan (Fritzing/KiCad) -->
