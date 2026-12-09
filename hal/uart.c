@@ -19,6 +19,7 @@ uart_operating_mode = 2 : Synchronous master mode
 */
 
 
+/** Writes UCSZ02 (UCSR0B) and UCSZ01:00 (UCSR0C) from the 3-bit frame size code. */
 void set_data_frame_size(framesize_t * framesize){
 
   UCSR0B = (UCSR0B & ~(1<<UCSZ02)) | ((((*framesize) >> 2) & 1) << UCSZ02);
@@ -34,6 +35,11 @@ void set_data_frame_size(framesize_t * framesize){
   uart_result_t uart_receive(uint8_t *data)      { return uart_receive8(data);}
 #endif
 
+/**
+ * Computes and writes UBRR0: async F_CPU/(16*baud)-1, async U2X F_CPU/(8*baud)-1,
+ * sync F_CPU/(2*baud)-1. Truncates instead of rounding (see docs/to-fix).
+ * baudrate 0 falls back to BAUDRATE.
+ */
 void
 set_baud(uart_config_t * config){
   uint32_t baud = config->baudrate ? config->baudrate : BAUDRATE;
@@ -52,6 +58,7 @@ set_baud(uart_config_t * config){
   UBRR0L = ubrrn & 0xFF;
 }
 
+/** USBS0: 0 = one stop bit, 1 = two (only bit 0 of the argument is used). */
 void 
 set_stop_bits(uint8_t two_stop_bits){
   // set 2 or 1 stop bit(s)
@@ -59,6 +66,7 @@ set_stop_bits(uint8_t two_stop_bits){
   UCSR0C |= ((two_stop_bits & 1)<<USBS0);
 }
 
+/** Writes UPM01:00 from parity_t. */
 void set_parity_mode(parity_t * parity){
   // clear previous and set new parity mode
   UCSR0C &= ~((1<<UPM01) | (1<<UPM00));
@@ -230,6 +238,7 @@ uart_receive9(uint16_t *data){
   return result;
 }
 
+// Unbounded: loops as long as bytes keep arriving
 void uart_flush(void) {
     uint8_t dummy;
     while (UCSR0A & (1 << RXC0)) {

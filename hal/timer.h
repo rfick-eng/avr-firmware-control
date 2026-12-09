@@ -5,42 +5,52 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// Clock Sources
+/**
+ * @file   timer.h
+ * @brief  Timer/Counter 0, 1 and 2: modes, frequency, PWM outputs, interrupts.
+ *
+ * | Timer | Width  | Outputs A / B       | Extras                         |
+ * |-------|--------|---------------------|--------------------------------|
+ * | 0     | 8 bit  | PD6 (D6) / PD5 (D5) | external clock T0              |
+ * | 1     | 16 bit | PB1 (D9) / PB2 (D10)| ICR1 as TOP, input capture, T1 |
+ * | 2     | 8 bit  | PB3 (D11) / PD3 (D3)| own prescaler table            |
+ *
+ * Modes: Normal, CTC, Fast PWM, Phase Correct PWM (all timers),
+ * Phase and Frequency Correct PWM (Timer1 only).
+ *
+ * Typical sequence:
+ * @code
+ * uint32_t hz;
+ * (void)timer_init(HAL_TIMER_1);
+ * (void)timer_set_mode(HAL_TIMER_1, TIMER_MODE_FAST_PWM, TIMER_TOP_ICR1);
+ * (void)timer_set_frequency(HAL_TIMER_1, 1000, &hz);   // TOP + prescaler
+ * (void)timer_set_channel(HAL_TIMER_1, TIMER_CH_A, TIMER_COM_CLEAR);
+ * (void)timer_set_duty(HAL_TIMER_1, TIMER_CH_A, 8000); // TOP is 15999 here: 50 %
+ * (void)timer_start(HAL_TIMER_1, 0);
+ * @endcode
+ *
+ * All functions are for main context only (not ISR-safe) unless noted.
+ * Timer2 always runs synchronously (asynchronous mode: see wip/README.md).
+ */
 
-// timer0 modes : normal , ctc , fast pwm, phase correct pwm
-
-/*timer1 modes:
-- normal
-- Clear Timer on Compare Match (CTC) Mode
-- Fast PWM Mode
-- Phase Correct PWM Mode
--  Phase and Frequency Correct PWM Mode
-*/  
-// timer1 features Input Capture and Noice Canceler
-
-// timer2 feature async clocking
-/*
-timer 2 modes:
-- normal
-- ctc
-- fast pwm
-- phase correct pwm
-*/
-
+/** Function called from a timer interrupt, see timer_attach_irq(). */
 typedef void (*timer_callback_t)(void);
 
-typedef enum:uint8_t{ 
-  HAL_TIMER_0, 
-  HAL_TIMER_1, 
+/** Timer instance. */
+typedef enum:uint8_t{
+  HAL_TIMER_0,
+  HAL_TIMER_1,
   HAL_TIMER_2,
   HAL_TIMER_COUNT
 } timer_id_t;
 
-typedef enum:uint8_t{ 
+/** Compare unit / output pin of a timer. */
+typedef enum:uint8_t{
   TIMER_CH_A,
   TIMER_CH_B
 } timer_channel_t;
 
+/** Compare output mode (COMnx1:0), see timer_set_channel(). */
 typedef enum : uint8_t {
   TIMER_COM_DISCONNECTED,   // 00: Pin normaler GPIO
   TIMER_COM_TOGGLE,         // 01: Toggle on Compare Match
@@ -48,6 +58,7 @@ typedef enum : uint8_t {
   TIMER_COM_SET             // 11: Inverting PWM / Set on Match
 } timer_com_t;
 
+/** Interrupt source, see timer_attach_irq(). */
 typedef enum : uint8_t {
   TIMER_IRQ_OVF,            // TOIEn,  Bit 0
   TIMER_IRQ_COMPA,          // OCIEnA, Bit 1
@@ -56,11 +67,16 @@ typedef enum : uint8_t {
   TIMER_IRQ_COUNT
 } timer_irq_t;
 
+/** External clock edge on T0 (PD4) / T1 (PD5). Not usable yet: no API selects it. */
 typedef enum : uint8_t {
   TIMER_CLK_EXT_FALLING,    // CS = 110, Pin T0/T1
   TIMER_CLK_EXT_RISING      // CS = 111
 } timer_ext_clk_t;
 
+/**
+ * Waveform generation mode. Together with timer_top_t it selects one WGM
+ * value of the datasheet tables; not every pair exists on every timer.
+ */
 typedef enum:uint8_t{
     TIMER_MODE_NORMAL,
     TIMER_MODE_CTC,
@@ -70,6 +86,11 @@ typedef enum:uint8_t{
     TIMER_MODE_COUNT
 } timer_mode_t;
 
+/**
+ * Where the counter's TOP comes from. OCRA/ICR1: variable, written by
+ * timer_set_frequency(). 0x00FF/0x01FF/0x03FF: fixed (0x1FF/0x3FF Timer1 only).
+ * MAX: Normal mode, 0xFF or 0xFFFF.
+ */
 typedef enum:uint8_t{
   TIMER_TOP_OCRA,
   TIMER_TOP_ICR1,
@@ -304,8 +325,102 @@ typedef enum:uint8_t{
  * @endcode
  */
 [[nodiscard]] status_t timer_set_channel(timer_id_t, timer_channel_t,timer_com_t);
+/**
+ * @brief  Selects the waveform generation mode (WGM bits).
+ *
+ * @p mode and @p top together pick one WGM value from the datasheet tables,
+ * e.g. (FAST_PWM, ICR1) = Timer1 mode 14. Fixed-TOP modes know their TOP at
+ * once; for OCRA/ICR1 modes call timer_set_frequency() next, until then
+ * timer_set_duty() returns STATUS_ERR_STATE.
+ *
+ * @param t     Claimed timer.
+ * @param mode  Waveform mode.
+ * @param top   TOP source; ICR1, 0x01FF, 0x03FF and PHASE_FREQ_CORRECT exist
+ *              on Timer1 only.
+ *
+ * @retval STATUS_OK               Mode written.
+ * @retval STATUS_ERR_PARAM        Invalid timer, mode or top value.
+ * @retval STATUS_ERR_STATE        Timer not claimed/suspended, or a channel set
+ *                                 with timer_set_channel() would be invalid in
+ *                                 the new mode (disconnect it first).
+ * @retval STATUS_ERR_UNSUPPORTED  This mode/top pair does not exist on @p t.
+ *
+ * @note   Written immediately, also while running; stop the timer first to
+ *         avoid one broken period. Prescaler, OCR and TCNT are kept.
+ * @note   Side effects: writes WGM bits in TCCRnA/TCCRnB.
+ *
+ * @code
+ * (void)timer_set_mode(HAL_TIMER_0, TIMER_MODE_FAST_PWM, TIMER_TOP_0X00FF);
+ * @endcode
+ */
 [[nodiscard]] status_t timer_set_mode(timer_id_t,timer_mode_t,timer_top_t);
+
+/**
+ * @brief  Sets the period for modes with variable TOP (OCRnA or ICR1).
+ *
+ * Picks the smallest prescaler whose TOP fits (finest duty resolution),
+ * writes TOP and stores the prescaler for timer_start(). Formulas:
+ * CTC/Fast PWM f = F_CPU / (N * (TOP + 1)), Phase (+Freq) Correct
+ * f = F_CPU / (2 * N * TOP). In CTC mode f is the compare-match rate; a
+ * toggling output pin runs at f / 2.
+ *
+ * @param t               Claimed timer in an OCRA or ICR1 mode.
+ * @param hz              Wanted frequency in Hz, > 0. Range at 16 MHz, Fast PWM:
+ *                        Timer1 about 0.24 Hz..8 MHz, Timer0/2 about 61 Hz..8 MHz
+ *                        (Phase Correct: half).
+ * @param[out] actual_hz  Frequency actually reached (rounded down), must not
+ *                        be NULL.
+ *
+ * @retval STATUS_OK         TOP written, prescaler stored.
+ * @retval STATUS_ERR_PARAM  hz = 0, actual_hz NULL, or no prescaler fits.
+ * @retval STATUS_ERR_STATE  Not claimed/suspended, or the mode has a fixed
+ *                           TOP (use timer_start() with a prescaler there).
+ *
+ * @warning The prescaler only reaches the hardware at the next
+ *          timer_start(); called on a running timer the frequency is wrong
+ *          until then if the prescaler changed (see docs/to-fix).
+ * @warning OCR values are not rescaled: after a new TOP the same duty value
+ *          is a different percentage.
+ * @note    In Fast PWM with TOP = ICR1, ICR1 is not double-buffered: a new
+ *          TOP below the current count makes the counter run to 0xFFFF once
+ *          (datasheet 15.9.3). Mode 15 (TOP = OCR1A) avoids that.
+ * @note    The chosen TOP is not returned (no timer_get_top() yet).
+ *
+ * @code
+ * uint32_t hz;
+ * (void)timer_set_frequency(HAL_TIMER_1, 25000, &hz);   // 25 kHz fan PWM
+ * @endcode
+ */
 [[nodiscard]] status_t timer_set_frequency(timer_id_t, uint32_t hz,uint32_t *actual_hz);
+
+/**
+ * @brief  Writes the compare value (OCRnA/OCRnB) of a channel.
+ *
+ * In PWM modes this is the duty: non-inverting Fast PWM is high for
+ * value + 1 of TOP + 1 ticks (value = TOP: always high; value = 0 still
+ * gives a 1-tick spike, disconnect the channel for real off). Phase Correct
+ * is high for value / TOP (0 = off). In Normal/CTC it is the match point.
+ *
+ * @param t      Claimed timer with known TOP.
+ * @param ch     TIMER_CH_A or TIMER_CH_B.
+ * @param value  0..TOP.
+ *
+ * @retval STATUS_OK         Written. PWM modes apply it at the next TOP or
+ *                           BOTTOM (double-buffered), Normal/CTC at once.
+ * @retval STATUS_ERR_PARAM  Invalid timer/channel, or value > TOP.
+ * @retval STATUS_ERR_STATE  Not claimed/suspended, or TOP still unknown
+ *                           (call timer_set_frequency() first).
+ *
+ * @warning In modes with TOP = OCRnA, channel A IS the TOP register: writing
+ *          it changes the frequency (not checked, see docs/to-fix). Use
+ *          channel B for PWM there.
+ * @note    16-bit writes are atomic. Side effects: writes OCRnA/OCRnB.
+ *
+ * @code
+ * // TOP 15999 (1 kHz at clk/1): 25 % duty
+ * (void)timer_set_duty(HAL_TIMER_1, TIMER_CH_A, 3999);
+ * @endcode
+ */
 [[nodiscard]] status_t timer_set_duty(timer_id_t, timer_channel_t , uint16_t value);
 
 /**

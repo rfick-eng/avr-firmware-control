@@ -233,6 +233,7 @@ static_assert(ARRAY_SIZE(timers) == HAL_TIMER_COUNT);
 
 //-------------LOOKUP-TABLES-END--------------------
 
+/** Common precondition of the public functions: valid id, claimed, not suspended. */
 static status_t check_ready(timer_id_t t) {
   if (t >= HAL_TIMER_COUNT)  return STATUS_ERR_PARAM;
   if (!state[t].in_use)      return STATUS_ERR_STATE;
@@ -240,6 +241,12 @@ static status_t check_ready(timer_id_t t) {
   return STATUS_OK;
 }
 
+/**
+ * Writes a timer register. 16-bit (Timer1): one volatile 16-bit store, which
+ * avr-gcc emits high byte first as the datasheet requires (TEMP register);
+ * atomic, because all 16-bit registers share one TEMP. 8-bit: low byte only.
+ * @p reg is the low-byte address from the descriptor.
+ */
 static void reg_write(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg, uint16_t v) {
   if (d->caps & TIMER_CAP_16BIT) {
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
@@ -258,6 +265,7 @@ static uint8_t timer_irq_flags(const HAL_FLASH timer_desc_t *d){
   return mask;
 }
 
+/** Counterpart of reg_write (low byte first, atomic). Currently unused. */
 static uint16_t reg_read(const HAL_FLASH timer_desc_t *d,volatile uint8_t *reg){
   if(d->caps & TIMER_CAP_16BIT){
     uint16_t v;
@@ -322,6 +330,7 @@ status_t timer_deinit(timer_id_t t){
   return STATUS_OK;
 }
 
+/** Splits the 4-bit WGM value: bits 1:0 -> TCCRnA WGMn1:0, bits 3:2 -> TCCRnB bits 4:3. */
 static void write_wgm(const HAL_FLASH timer_desc_t * d,uint8_t wgm){
   *d->tccra = (uint8_t)(*d->tccra & (uint8_t)~0x03) | (wgm & 0x03);
   *d->tccrb = (uint8_t)(*d->tccrb & (uint8_t)~0x18) | ((wgm & 0x0C) << 1);
@@ -665,12 +674,13 @@ status_t timer_set_duty(timer_id_t t, timer_channel_t ch, uint16_t value){
   if (state[t].top == 0) return STATUS_ERR_STATE;   // TOP not set yet: call timer_set_frequency first
   if (value > state[t].top) return STATUS_ERR_PARAM;
   const HAL_FLASH timer_desc_t *d = &timers[t];
-  reg_write(d, ch == TIMER_CH_A ? d->ocra : d->ocrb, value); // Signatur prüfen
+  reg_write(d, ch == TIMER_CH_A ? d->ocra : d->ocrb, value);
   return STATUS_OK;
 }
 
 //------------------- Interrupts -------------------
 
+/** Precondition of attach/detach: ready timer, valid source, CAPT only with ICR. */
 static status_t check_irq(timer_id_t t, timer_irq_t irq){
   status_t s = check_ready(t);
   if (s != STATUS_OK) return s;
@@ -712,11 +722,13 @@ status_t timer_detach_irq(timer_id_t t, timer_irq_t irq){
   return STATUS_OK;
 }
 
+/** Called by every timer ISR: runs the attached callback, if any. */
 static inline void dispatch(timer_id_t t, timer_irq_t irq){
   const timer_callback_t f = callbacks[t][irq];
   if (f != nullptr) f();
 }
 
+// All 10 vectors are always linked (about 70 bytes each), see timer_attach_irq
 #define TIMER_ISR(vector, t, irq) ISR(vector) { dispatch(t, irq); }
 
 TIMER_ISR(TIMER0_OVF_vect,   HAL_TIMER_0, TIMER_IRQ_OVF)
