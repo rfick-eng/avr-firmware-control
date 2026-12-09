@@ -1,14 +1,22 @@
 MCU = atmega328p
 F_CPU = 16000000UL
 
-PROGRAMMER_ARGS = -P COM3
 BUILD_DIR = build
 
-GCC_DIR = /d/avr-gcc/bin
+# Überschreibbar beim Aufruf, z.B. make flash PORT=/dev/ttyUSB0
+# GCC_DIR leer lassen (make GCC_DIR=), um die Tools aus dem PATH zu nehmen
+PORT    ?= COM3
+GCC_DIR ?= /d/avr-gcc/bin
 
-CC = "$(GCC_DIR)/avr-gcc.exe"
-OBJCOPY = "$(GCC_DIR)/avr-objcopy.exe"
-AVRDUDE = "$(GCC_DIR)/avrdude.exe" -C "$(GCC_DIR)/avrdude.conf"
+PROGRAMMER_ARGS ?= -P $(PORT)
+
+TOOL_PREFIX = $(if $(GCC_DIR),$(GCC_DIR)/)
+AVRDUDE_CONF ?= $(if $(GCC_DIR),$(GCC_DIR)/avrdude.conf)
+
+CC      = "$(TOOL_PREFIX)avr-gcc"
+OBJCOPY = "$(TOOL_PREFIX)avr-objcopy"
+SIZE    = "$(TOOL_PREFIX)avr-size"
+AVRDUDE = "$(TOOL_PREFIX)avrdude" $(if $(AVRDUDE_CONF),-C "$(AVRDUDE_CONF)")
 
 UART_FRAMESIZE ?= 8
 
@@ -44,9 +52,12 @@ flash: $(BUILD_DIR)/main.hex
 
 -include $(OBJS:.o=.d)
 
-.PHONY: clean all flash
+.PHONY: clean all flash size
 
 all : $(BUILD_DIR)/main.hex
 
 clean :
 	rm -rf $(BUILD_DIR)
+
+size : $(BUILD_DIR)/main.elf
+	$(SIZE) $<
