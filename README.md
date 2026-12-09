@@ -11,8 +11,10 @@ Modular hardware abstraction layer for the ATmega328P, written in C23
 - DC fan through an L293D: EN1 = D9 (OC1A, PWM), IN1 = D8, IN2 = D7
 - Stage LEDs: D4 green, D3 yellow, D2 red; light LED (white): D13
 
+Wiring: Fritzing sketch [`media/fritzing/avr-firmware-control.fzz`](media/fritzing/avr-firmware-control.fzz).
+
 <!-- TODO: Foto -->
-<!-- TODO: Schaltplan (Fritzing/KiCad) -->
+<!-- TODO: Breadboard-Ansicht aus Fritzing als PNG/SVG exportieren und hier einbinden -->
 
 ## Architecture
 
