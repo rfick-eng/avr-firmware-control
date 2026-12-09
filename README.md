@@ -14,7 +14,7 @@ Modular hardware abstraction layer for the ATmega328P, written in C23
 Wiring: Fritzing sketch [`media/fritzing/avr-firmware-control.fzz`](media/fritzing/avr-firmware-control.fzz).
 
 <!-- TODO: Foto -->
-<!-- TODO: Breadboard-Ansicht aus Fritzing als PNG/SVG exportieren und hier einbinden -->
+![Breadboard view](media/fritzing/avr-firmware-control_Steckplatine.svg)
 
 ## Architecture
 
