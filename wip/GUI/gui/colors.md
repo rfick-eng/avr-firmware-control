@@ -11,3 +11,5 @@ https://coolors.co/palette/02010a-04052e-140152-22007c-0d00a4
 
 EVEN MORE PURPLE:
 https://coolors.co/palette/b45b87-a84370-923b70-7c3d70-684078-59406f-48466d-3d385c-352a43-272433
+Farbpalette (vorher in README.md):
+https://colorhunt.co/palette/2d32504247697077a1f6b17a
